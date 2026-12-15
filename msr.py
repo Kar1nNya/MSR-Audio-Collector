@@ -12,8 +12,11 @@
     * 官网 /api/song/<cid> 返回的 sourceUrl 带有会轮换的签名，不能长期缓存。
       下载每个文件前实时解析最新 sourceUrl。
     * 当前只下载 WAV 原文件，不调用 FFmpeg / FLAC。
-    * 下载先写 <name>.wav.part，校验大小与 RIFF/WAVE 头后才原子重命名为 .wav；
-      中断或取消后保留 .part，下次自动用 HTTP Range 续传。
+    * 下载先写 <name>.wav.part，校验大小与 RIFF/WAVE 头并写入 ID3 标签后，
+      才原子重命名为 .wav；中断或取消后保留 .part，下次自动用 HTTP Range 续传。
+    * 新下载的文件会写入 ID3v2.3 文本标签（歌名、专辑、艺人、曲序）和 MSR
+      COMM 备注（belong / Song CID / Album CID / Metadata Version / Powered by）；
+      只改容器标签，不重编码音频，也不会回溯改写之前已存在的 WAV。
 """
 
 from __future__ import annotations
@@ -44,6 +47,8 @@ except Exception:  # pragma: no cover - wcwidth 通常随 prompt_toolkit 安装
 
 APP_NAME = "MSR Audio Collector"
 APP_VERSION = "0.1.0"
+TOOL_CREDIT = "MSR-Audio-Collector"
+METADATA_VERSION = 1
 ROOT_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT_DIR / "data"
 DEFAULT_DOWNLOAD_DIR = ROOT_DIR / "downloads"
@@ -98,6 +103,10 @@ class UpdateCancelled(MsrError):
 
 class TransientDownloadError(MsrError):
     """可通过刷新签名地址 / 续传恢复的下载错误。"""
+
+
+class AudioMetadataError(MsrError):
+    """下载完成后写入 WAV 的 ID3 元数据失败。"""
 
 
 # ---------------------------------------------------------------------------
@@ -578,10 +587,83 @@ class DownloadTask:
     track_number: int
     rel_path: Path
     dest: Path
+    song_artists: list[str] = field(default_factory=list)
+    album_artists: list[str] = field(default_factory=list)
+    belong: str = ""
+    track_total: int = 0
     status: str = "pending"
     done_bytes: int = 0
     total_bytes: int = 0
     error: str = ""
+
+
+def build_metadata_comment(task: DownloadTask) -> str:
+    """生成写入 ID3 COMM 的备注：来源归属、稳定 CID 与元数据格式版本。"""
+    lines: list[str] = []
+    belong = _clean_text(task.belong)
+    if belong:
+        lines.append(f"belong: {belong}")
+    lines.extend(
+        [
+            f"Song CID: {_clean_text(task.cid)}",
+            f"Album CID: {_clean_text(task.album_cid)}",
+            f"Metadata Version: {METADATA_VERSION}",
+            f"Powered by {TOOL_CREDIT} v{APP_VERSION}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def write_wav_metadata(path: Path, task: DownloadTask) -> None:
+    """用 mutagen 给 WAV 写入标准 ID3 文本标签与 MSR 备注（不重编码音频）。"""
+    try:
+        from mutagen import MutagenError
+        from mutagen.id3 import COMM, TALB, TIT2, TPE1, TPE2, TRCK
+        from mutagen.wave import WAVE as MutagenWave
+    except ImportError as exc:  # pragma: no cover - 通常由 requirements.txt 保证
+        raise AudioMetadataError(
+            "缺少 mutagen，无法写入音频元数据；请运行 python -m pip install -r requirements.txt"
+        ) from exc
+
+    song_cid = _clean_text(task.cid)
+    album_cid = _clean_text(task.album_cid)
+    if not song_cid or not album_cid:
+        raise AudioMetadataError("缺少歌曲 CID 或专辑 CID，无法写入元数据")
+    song_title = _clean_text(task.song_name)
+    album_title = _clean_text(task.album_name)
+    if not song_title or not album_title:
+        raise AudioMetadataError("缺少歌名或专辑名，无法写入元数据")
+
+    song_artists = _clean_text_list(task.song_artists)
+    album_artists = _clean_text_list(task.album_artists)
+    try:
+        audio = MutagenWave(str(path))
+        if audio.tags is None:
+            audio.add_tags()
+        tags = audio.tags
+        # UTF-16 + ID3v2.3 对中文与常见播放器的兼容性更好。
+        tags.add(TIT2(encoding=1, text=song_title))
+        tags.add(TALB(encoding=1, text=album_title))
+        if song_artists:
+            tags.add(TPE1(encoding=1, text=" / ".join(song_artists)))
+        if album_artists:
+            tags.add(TPE2(encoding=1, text=" / ".join(album_artists)))
+        if task.track_number > 0:
+            track = str(task.track_number)
+            if task.track_total > 0:
+                track += f"/{task.track_total}"
+            tags.add(TRCK(encoding=1, text=track))
+        tags.add(
+            COMM(
+                encoding=1,
+                lang="zho",
+                desc="",
+                text=[build_metadata_comment(task)],
+            )
+        )
+        audio.save(v2_version=3)
+    except (MutagenError, OSError, ValueError) as exc:
+        raise AudioMetadataError(f"写入 WAV 元数据失败：{exc}") from exc
 
 
 def plan_downloads(library: Library, selected_cids: Iterable[str], out_dir: Path) -> list[DownloadTask]:
@@ -615,6 +697,10 @@ def plan_downloads(library: Library, selected_cids: Iterable[str], out_dir: Path
                     track_number=index,
                     rel_path=rel_path,
                     dest=out_dir / rel_path,
+                    song_artists=list(song.artists) or list(album.artists),
+                    album_artists=list(album.artists),
+                    belong=album.belong,
+                    track_total=len(album.songs),
                 )
             )
     return tasks
@@ -748,9 +834,17 @@ def download_one(
                     if actual < 44 or not is_valid_wav_file(part):
                         part.unlink(missing_ok=True)
                         raise TransientDownloadError("返回的数据不是有效的 WAV 文件")
+                    try:
+                        write_wav_metadata(part, task)
+                    except AudioMetadataError as exc:
+                        part.unlink(missing_ok=True)
+                        task.status = "failed"
+                        task.error = str(exc)
+                        return
+                    actual = part.stat().st_size  # 含新增的 ID3 标签块
                     os.replace(part, dest)
                     task.status = "done"
-                    task.total_bytes = total or actual
+                    task.total_bytes = actual
                     task.done_bytes = actual
                     task.error = ""
                     return
@@ -3061,7 +3155,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  python msr.py --theme pink         指定启动主题（红 / 粉 / 橙 / 白 / 绿 / 蓝）\n"
             "                                     TUI 内按 t 切换并自动保存，下次启动沿用\n"
             "\n"
-            "当前仅下载官网 WAV 原文件；FFmpeg / FLAC 工具暂不调用。\n"
+            "仅下载官网 WAV 原文件；新下载完成后自动写入 ID3v2.3 文本标签与 MSR 备注。\n"
+            "FFmpeg / FLAC 工具暂不调用。\n"
         ),
     )
     parser.add_argument("--out", metavar="DIR", default=None, help="下载保存目录（仅本次启动；TUI 中按 d 可修改并记住）")

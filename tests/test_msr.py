@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -31,10 +32,30 @@ import msr  # noqa: E402
 
 
 def make_wav(size: int, seed: int = 1) -> bytes:
-    """生成 >= 44 字节、带合法 RIFF/WAVE 头的确定性测试负载。"""
+    """生成 >= 44 字节、含 fmt/data 块的确定性 16-bit PCM WAV（可被 mutagen 解析）。"""
     size = max(64, size)
     audio = bytes(((i * 31 + seed * 17) % 251) for i in range(size - 44))
-    return b"RIFF" + (size - 8).to_bytes(4, "little") + b"WAVE" + (b"\x00" * 28) + b"data" + audio
+    fmt = struct.pack("<HHIIHH", 1, 1, 48000, 96000, 2, 16)
+    return (
+        b"RIFF" + (size - 8).to_bytes(4, "little") + b"WAVE"
+        + b"fmt " + struct.pack("<I", len(fmt)) + fmt
+        + b"data" + struct.pack("<I", len(audio)) + audio
+    )
+
+
+def wav_audio_data(blob: bytes) -> bytes:
+    """按 RIFF 块长度提取 data 块，用于确认写标签没有改动音频负载。"""
+    if blob[:4] != b"RIFF" or blob[8:12] != b"WAVE":
+        raise AssertionError("not a RIFF/WAVE file")
+    pos = 12
+    while pos + 8 <= len(blob):
+        chunk_id = blob[pos:pos + 4]
+        chunk_size = struct.unpack_from("<I", blob, pos + 4)[0]
+        start = pos + 8
+        if chunk_id == b"data":
+            return blob[start:start + chunk_size]
+        pos = start + chunk_size + (chunk_size & 1)
+    raise AssertionError("WAVE has no data chunk")
 
 
 def make_ui_library() -> msr.Library:
@@ -239,7 +260,9 @@ class FakeAudioClient(msr.MsrClient):
 def make_task(dest: Path, cid: str = "100001") -> msr.DownloadTask:
     return msr.DownloadTask(
         cid=cid, song_name="歌", album_cid="0001", album_name="专辑",
-        track_number=1, rel_path=Path("专辑") / "01 - 歌.wav", dest=dest,
+        song_artists=["歌手甲", "歌手乙"], album_artists=["专辑艺人"],
+        belong="arknights", track_number=1, track_total=2,
+        rel_path=Path("专辑") / "01 - 歌.wav", dest=dest,
     )
 
 
@@ -334,6 +357,46 @@ class HelperTests(unittest.TestCase):
             self.assertFalse(msr.is_valid_wav_file(p))
             self.assertFalse(msr.is_valid_wav_file(Path(td) / "missing.wav"))
 
+    def test_plan_downloads_carries_metadata_fields(self):
+        lib = make_ui_library()
+        lib.albums[0].artists = ["专辑艺人"]
+        task = msr.plan_downloads(lib, {"100002"}, Path("downloads"))[0]
+        self.assertEqual(task.song_name, "Second Song")
+        self.assertEqual(task.song_artists, ["Artist A"])
+        self.assertEqual(task.album_artists, ["专辑艺人"])
+        self.assertEqual(task.belong, "arknights")
+        self.assertEqual(task.track_number, 2)
+        self.assertEqual(task.track_total, 2)
+        # 曲目艺人缺失时回退到专辑艺人
+        lib.albums[0].songs[0].artists = []
+        fallback = msr.plan_downloads(lib, {"100001"}, Path("downloads"))[0]
+        self.assertEqual(fallback.song_artists, ["专辑艺人"])
+
+    def test_metadata_comment_uses_schema_version_and_omits_empty_belong(self):
+        with tempfile.TemporaryDirectory() as td:
+            task = make_task(Path(td) / "a.wav")
+        task.belong = "  "
+        comment = msr.build_metadata_comment(task)
+        self.assertEqual(msr.METADATA_VERSION, 1)
+        self.assertEqual(msr.TOOL_CREDIT, "MSR-Audio-Collector")
+        self.assertEqual(
+            comment,
+            f"Song CID: 100001\nAlbum CID: 0001\nMetadata Version: 1\n"
+            f"Powered by MSR-Audio-Collector v{msr.APP_VERSION}",
+        )
+        self.assertNotIn("belong:", comment)
+        self.assertNotIn("http", comment.lower())
+        task.belong = "arknights"
+        self.assertTrue(msr.build_metadata_comment(task).startswith("belong: arknights\n"))
+        task.belong = "  明天方舟  "
+        self.assertIn("belong: 明天方舟\n", msr.build_metadata_comment(task))
+        old = msr.METADATA_VERSION
+        try:
+            msr.METADATA_VERSION = 2
+            self.assertIn("Metadata Version: 2\n", msr.build_metadata_comment(task))
+        finally:
+            msr.METADATA_VERSION = old
+
 
 # ---------------------------------------------------------------------------
 # Index building
@@ -425,9 +488,12 @@ class DownloadTests(unittest.TestCase):
             task = make_task(self.tmp / "专辑" / "01 - 歌.wav")
             msr.download_one(task, client)
             self.assertEqual(task.status, "done", task.error)
-            self.assertEqual(task.done_bytes, len(self.payload))
-            self.assertEqual(task.total_bytes, len(self.payload))
-            self.assertEqual(task.dest.read_bytes(), self.payload)
+            self.assertEqual(task.done_bytes, task.dest.stat().st_size)
+            self.assertEqual(task.total_bytes, task.dest.stat().st_size)
+            self.assertGreater(task.done_bytes, len(self.payload))
+            written = task.dest.read_bytes()
+            self.assertEqual(wav_audio_data(written), wav_audio_data(self.payload))
+            self.assertNotEqual(written, self.payload)  # 已嵌入 ID3 标签
             self.assertFalse(task.dest.with_name(task.dest.name + ".part").exists())
             self.assertEqual(len(client.fetch_calls), 1)
             self.assertEqual(len(server.state.requests), 1)
@@ -436,9 +502,65 @@ class DownloadTests(unittest.TestCase):
             task2 = make_task(task.dest)
             msr.download_one(task2, client)
             self.assertEqual(task2.status, "skipped")
-            self.assertEqual(task2.done_bytes, len(self.payload))
+            # 跳过时按磁盘上的最终文件计数，其中包含已写入的 ID3 标签。
+            self.assertEqual(task2.done_bytes, task.dest.stat().st_size)
+            self.assertEqual(task2.total_bytes, task.dest.stat().st_size)
+            self.assertEqual(task.dest.read_bytes(), written)  # 跳过不改写已有文件
             self.assertEqual(len(client.fetch_calls), 1)
             self.assertEqual(len(server.state.requests), 1)
+
+    def test_fresh_download_writes_id3_metadata(self):
+        from mutagen.wave import WAVE
+
+        with AudioServer(self.payload) as server:
+            client = FakeAudioClient(server.base_url)
+            task = make_task(self.tmp / "专辑" / "01 - 歌.wav")
+            msr.download_one(task, client)
+            self.assertEqual(task.status, "done", task.error)
+            audio = WAVE(str(task.dest))
+            self.assertEqual(tuple(audio.tags.version[:2]), (2, 3))
+            self.assertEqual(audio.tags["TIT2"].text, ["歌"])
+            self.assertEqual(audio.tags["TALB"].text, ["专辑"])
+            self.assertEqual(audio.tags["TPE1"].text, ["歌手甲 / 歌手乙"])
+            self.assertEqual(audio.tags["TPE2"].text, ["专辑艺人"])
+            self.assertEqual(audio.tags["TRCK"].text, ["1/2"])
+            comments = audio.tags.getall("COMM")
+            self.assertEqual(len(comments), 1)
+            self.assertEqual(comments[0].lang, "zho")
+            self.assertEqual(comments[0].desc, "")
+            self.assertEqual(
+                comments[0].text,
+                [
+                    "belong: arknights\nSong CID: 100001\nAlbum CID: 0001\n"
+                    f"Metadata Version: {msr.METADATA_VERSION}\n"
+                    f"Powered by MSR-Audio-Collector v{msr.APP_VERSION}"
+                ],
+            )
+            self.assertEqual(audio.tags.getall("TXXX"), [])
+            self.assertEqual(wav_audio_data(task.dest.read_bytes()), wav_audio_data(self.payload))
+            self.assertFalse(task.dest.with_name(task.dest.name + ".part").exists())
+
+    def test_metadata_failure_does_not_publish_untagged_file(self):
+        with AudioServer(self.payload) as server:
+            client = FakeAudioClient(server.base_url)
+            dest = self.tmp / "a.wav"
+            task = make_task(dest)
+            original = msr.write_wav_metadata
+
+            def fail(path, download_task):
+                self.assertTrue(Path(path).name.endswith(".part"))
+                raise msr.AudioMetadataError("模拟写入标签失败")
+
+            msr.write_wav_metadata = fail
+            try:
+                msr.download_one(task, client, retry_backoff=0)
+            finally:
+                msr.write_wav_metadata = original
+            self.assertEqual(task.status, "failed")
+            self.assertIn("模拟写入标签失败", task.error)
+            self.assertFalse(dest.exists())
+            self.assertFalse(dest.with_name(dest.name + ".part").exists())
+            self.assertEqual(len(client.fetch_calls), 1)  # 本地标签错误不触发重新下载
 
     def test_existing_invalid_final_file_is_not_overwritten(self):
         with AudioServer(self.payload) as server:
@@ -461,7 +583,7 @@ class DownloadTests(unittest.TestCase):
             task = make_task(dest)
             msr.download_one(task, client)
             self.assertEqual(task.status, "done", task.error)
-            self.assertEqual(dest.read_bytes(), self.payload)
+            self.assertEqual(wav_audio_data(dest.read_bytes()), wav_audio_data(self.payload))
             self.assertFalse(part.exists())
             self.assertEqual(server.state.requests, [("/audio/100001.wav?sig=random", "bytes=60000-")])
             self.assertEqual(len(client.fetch_calls), 1)
@@ -476,7 +598,7 @@ class DownloadTests(unittest.TestCase):
             task = make_task(dest)
             msr.download_one(task, client)
             self.assertEqual(task.status, "done", task.error)
-            self.assertEqual(dest.read_bytes(), self.payload)
+            self.assertEqual(wav_audio_data(dest.read_bytes()), wav_audio_data(self.payload))
             self.assertFalse(part.exists())
             self.assertEqual(server.state.requests[0][1], f"bytes={len(b'stale partial bytes')}-")
 
@@ -489,7 +611,7 @@ class DownloadTests(unittest.TestCase):
             task = make_task(dest)
             msr.download_one(task, client, retry_backoff=0)
             self.assertEqual(task.status, "done", task.error)
-            self.assertEqual(dest.read_bytes(), self.payload)
+            self.assertEqual(wav_audio_data(dest.read_bytes()), wav_audio_data(self.payload))
             self.assertFalse(part.exists())
             self.assertEqual(len(client.fetch_calls), 2)
             self.assertEqual(len(server.state.requests), 2)
@@ -505,7 +627,7 @@ class DownloadTests(unittest.TestCase):
             msr.download_one(task, client, retry_backoff=0)
             self.assertEqual(task.status, "done", task.error)
             self.assertEqual(len(client.fetch_calls), 2)  # 每次重试都实时解析 sourceUrl
-            self.assertEqual(dest.read_bytes(), self.payload)
+            self.assertEqual(wav_audio_data(dest.read_bytes()), wav_audio_data(self.payload))
 
     def test_html_instead_of_audio_fails_and_cleans_part(self):
         with AudioServer(self.payload) as server:
@@ -540,7 +662,7 @@ class DownloadTests(unittest.TestCase):
             task2 = make_task(dest)
             msr.download_one(task2, client, retry_backoff=0)
             self.assertEqual(task2.status, "done", task2.error)
-            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(wav_audio_data(dest.read_bytes()), wav_audio_data(payload))
             self.assertFalse(part.exists())
             self.assertEqual(server.state.requests[-1][1], f"bytes={held}-")
 
@@ -578,7 +700,7 @@ class DownloadTests(unittest.TestCase):
             task2 = make_task(dest)
             msr.download_one(task2, client)
             self.assertEqual(task2.status, "done", task2.error)
-            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(wav_audio_data(dest.read_bytes()), wav_audio_data(payload))
             self.assertIn(f"bytes={held}-", [r[1] for r in server.state.requests])
 
     def test_download_manager_multiple_tasks(self):
@@ -590,9 +712,12 @@ class DownloadTests(unittest.TestCase):
                 self.assertTrue(manager.finished_event.wait(10))
                 self.assertTrue(manager.is_finished)
                 self.assertEqual(manager.counts(), {"done": 3})
-                self.assertEqual(manager.done_bytes(), 3 * len(self.payload))
+                self.assertEqual(manager.done_bytes(), sum(t.dest.stat().st_size for t in tasks))
                 self.assertEqual(manager.progress_fraction(), 1.0)
-                self.assertTrue(all(t.dest.read_bytes() == self.payload for t in tasks))
+                self.assertTrue(all(
+                    wav_audio_data(t.dest.read_bytes()) == wav_audio_data(self.payload)
+                    for t in tasks
+                ))
             finally:
                 manager.close()
         # 空任务管理器立即可用
