@@ -702,6 +702,10 @@ class UITests(unittest.TestCase):
             self.assertEqual(cursor.bgcolor, tokens["accent"].lstrip("#"))
             self.assertEqual(cursor.color, tokens["on_accent"].lstrip("#"))
             self.assertTrue(cursor.bold)
+            badge = style.get_attrs_for_style_str("class:modal.badge")
+            self.assertEqual(badge.bgcolor, tokens["accent"].lstrip("#"))
+            self.assertEqual(badge.color, tokens["on_accent"].lstrip("#"))
+            self.assertTrue(badge.bold)
             self.assertEqual(style.get_attrs_for_style_str("class:status.ok").color, "4ade80")
             self.assertEqual(style.get_attrs_for_style_str("class:status.error").color, "fb7185")
             self.assertEqual(style.get_attrs_for_style_str("class:row.selected").color, "86efac")
@@ -784,8 +788,16 @@ class UITests(unittest.TestCase):
                 self.assertEqual(len(rows), height)
                 self.assertEqual([msr.display_width("".join(t for _, t in row)) for row in rows], [width] * height)
                 text = msr.screen_plain_text(rows)
+                screen_lines = text.splitlines()
+                self.assertEqual(len(msr.INFO_ART), 5)
+                self.assertEqual(max(msr.display_width(line) for line in msr.INFO_ART), 34)
                 for art_line in msr.INFO_ART:
                     self.assertIn(art_line, text)
+                for art_index, wordmark in ((1, msr.INFO_WORDMARK[0]), (2, msr.INFO_WORDMARK[1])):
+                    self.assertTrue(
+                        any(msr.INFO_ART[art_index] in line and wordmark in line for line in screen_lines),
+                        f"wordmark {wordmark!r} should sit beside the ASCII artwork",
+                    )
                 self.assertIn(msr.INFO_TAGLINE, text)
                 self.assertIn("作者：Karinnn", text)
                 self.assertIn("本工具是非官方粉丝作品", text)
@@ -795,8 +807,11 @@ class UITests(unittest.TestCase):
                 self.assertIn("关于 · MSR Audio Collector", text)
                 version = f"v{msr.APP_VERSION}"
                 self.assertIn(version, text)
-                version_styles = [style for row in rows for style, piece in row if piece == version]
-                self.assertEqual(version_styles, ["modal.dim"])
+                badge_styles = [style for row in rows for style, _ in row if style == "modal.badge"]
+                self.assertEqual(badge_styles, ["modal.badge"])
+                badge_text = "".join(piece for row in rows for style, piece in row if style == "modal.badge")
+                self.assertEqual(badge_text, f" {version} ")
+                self.assertTrue(any(msr.INFO_ART[3] in line and badge_text in line for line in screen_lines))
 
         # 信息页不响应列表导航；Esc / Enter / i / q 均可关闭，不会意外退出应用。
         cursor_before = ui.album_cursor

@@ -1099,15 +1099,15 @@ HELP_LINES = [
     "  q / Ctrl+C             退出",
 ]
 
-# 信息弹窗使用的 ASCII 字标（digital 风格），按两行排版以适配 72 列的最小终端。
-INFO_ART = (
-    "+-+-+-+-+-+-+-+ +-+-+-+-+-+",
-    "|M|o|n|s|t|e|r| |S|i|r|e|n|",
-    "+-+-+-+-+-+-+-+ +-+-+-+-+-+",
-    "+-+-+-+-+-+-+-+-+-+ +-+-+-+-+-+ +-+-+-+-+-+-+-+-+",
-    "|R|e|c|o|r|d|s| |A|u|d|i|o| |C|o|l|l|e|c|t|o|r|",
-    "+-+-+-+-+-+-+-+-+-+ +-+-+-+-+-+ +-+-+-+-+-+-+-+-+",
+# 信息弹窗使用的 ASCII 字标（sub-zero 风格）：以品牌缩写 MSR 为主体，右侧配英文全称。
+INFO_ART = tuple(
+    r""" __    __     ______     ______
+/\ "-./  \   /\  ___\   /\  == \
+\ \ \-./\ \  \ \___  \  \ \  __<
+ \ \_\ \ \_\  \/\_____\  \ \_\ \_\
+  \/_/  \/_/   \/_____/   \/_/ /_/""".splitlines()
 )
+INFO_WORDMARK = ("Monster Siren Records", "Audio Collector")
 INFO_TAGLINE = "把塞壬唱片的 WAV 原档，收藏进你的本地曲库。"
 INFO_AUTHOR = "Karinnn"
 INFO_DISCLAIMER = (
@@ -2275,7 +2275,7 @@ def _render_help_overlay(
 def _render_info_overlay(
     width: int, height: int
 ) -> tuple[list[list[tuple[str, str]]], int, int, int]:
-    """项目信息 / 作者 / 免责声明；ASCII 字标右侧用弱化色标注版本信息。"""
+    """项目信息：sub-zero ASCII 字标 + 英文名称字标 + 主题色底版本徽标。"""
     mw = max(60, min(width - 4, 88))
     inner_w = mw - 2
     content: list[list[tuple[str, str]]] = []
@@ -2293,15 +2293,25 @@ def _render_info_overlay(
         content.append(b.fragments())
 
     art_w = max(display_width(line) for line in INFO_ART)
-    art_left = max(0, (inner_w - art_w) // 2)
     version = f"v{APP_VERSION}"
+    mark_w = max(
+        max(display_width(line) for line in INFO_WORDMARK),
+        display_width(version) + 2,
+    )
+    gap = 3
+    logo_left = max(0, (inner_w - (art_w + gap + mark_w)) // 2)
     for index, line in enumerate(INFO_ART):
         b = LineBuilder(inner_w, "modal")
-        b.add("modal.title", " " * art_left + line)
-        if index == len(INFO_ART) - 1:
-            # 终端无法真正改变字号，用弱化色把版本信息放在字标右下方，形成次级视觉层级。
-            b.add("modal", "  ")
-            b.add("modal.dim", version)
+        b.add("modal", " " * logo_left)
+        b.add("modal.title", line)
+        b.add("modal", " " * (art_w - display_width(line) + gap))
+        if index == 1:
+            b.add("modal.title", INFO_WORDMARK[0])
+        elif index == 2:
+            b.add("modal", INFO_WORDMARK[1])
+        elif index == 3:
+            # 终端无法改变字号；用主题主色填充版本徽标的背景，反色粗体文字形成视觉层级。
+            b.add("modal.badge", f" {version} ")
         b.fill("modal")
         content.append(b.fragments())
 
@@ -2789,6 +2799,7 @@ def _cached_prompt_style(key: str):
             "modal": f"bg:{t['modal_bg']} {t['modal_fg']}",
             "modal.border": f"bg:{t['modal_bg']} {t['accent']}",
             "modal.title": f"bg:{t['modal_bg']} {t['accent_light']} bold",
+            "modal.badge": f"bg:{t['accent']} {t['on_accent']} bold",
             "modal.dim": f"bg:{t['modal_bg']} {t['dim']}",
             "modal.accent": f"bg:{t['modal_bg']} #4ade80 bold",
             "modal.error": f"bg:{t['modal_bg']} #fb7185",
