@@ -790,7 +790,7 @@ class UITests(unittest.TestCase):
             msr.INFO_DISCLAIMER,
             (
                 ("免责声明：", "本工具是非官方粉丝作品，"),
-                "仅供学习用途，请在24小时内删除",
+                "仅供学习用途，请在24小时内删除，",
                 ("", "与 HyperGryph、上海鹰角网络科技有限公司无关。"),
                 ("", "音乐版权归上海鹰角网络科技有限公司和艺术家们所有。"),
             ),
@@ -816,7 +816,7 @@ class UITests(unittest.TestCase):
                 self.assertIn(msr.INFO_TAGLINE, text)
                 self.assertIn("作者：Karinnn", text)
                 self.assertIn("本工具是非官方粉丝作品", text)
-                self.assertIn("仅供学习用途，请在24小时内删除", text)
+                self.assertIn("仅供学习用途，请在24小时内删除，", text)
                 self.assertIn("与 HyperGryph、上海鹰角网络科技有限公司无关。", text)
                 self.assertIn("音乐版权归上海鹰角网络科技有限公司和艺术家们所有。", text)
                 self.assertIn("按 Esc / Enter / i 返回", text)
