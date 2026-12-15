@@ -780,6 +780,21 @@ class UITests(unittest.TestCase):
 
     def test_info_overlay_shows_ascii_version_author_disclaimer_and_close_keys(self):
         ui = self.ui
+        self.assertEqual(msr.INFO_WORDMARK, ("Monster Siren Records", "Audio Collector"))
+        self.assertEqual(
+            msr.INFO_TAGLINE,
+            "把属于塞壬唱片的音律，更便捷的存入你的本地曲库。",
+        )
+        self.assertEqual(msr.INFO_AUTHOR, "Karinnn")
+        self.assertEqual(
+            msr.INFO_DISCLAIMER,
+            (
+                ("免责声明：", "本工具是非官方粉丝作品，"),
+                "仅供学习用途，请在24小时内删除",
+                ("", "与 HyperGryph、上海鹰角网络科技有限公司无关。"),
+                ("", "音乐版权归上海鹰角网络科技有限公司和艺术家们所有。"),
+            ),
+        )
         send_key(ui, "i")
         self.assertEqual(ui.mode, "info")
         for width, height in ((72, 20), (100, 30)):
@@ -801,6 +816,7 @@ class UITests(unittest.TestCase):
                 self.assertIn(msr.INFO_TAGLINE, text)
                 self.assertIn("作者：Karinnn", text)
                 self.assertIn("本工具是非官方粉丝作品", text)
+                self.assertIn("仅供学习用途，请在24小时内删除", text)
                 self.assertIn("与 HyperGryph、上海鹰角网络科技有限公司无关。", text)
                 self.assertIn("音乐版权归上海鹰角网络科技有限公司和艺术家们所有。", text)
                 self.assertIn("按 Esc / Enter / i 返回", text)

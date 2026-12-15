@@ -1108,10 +1108,11 @@ INFO_ART = tuple(
   \/_/  \/_/   \/_____/   \/_/ /_/""".splitlines()
 )
 INFO_WORDMARK = ("Monster Siren Records", "Audio Collector")
-INFO_TAGLINE = "把塞壬唱片的 WAV 原档，收藏进你的本地曲库。"
+INFO_TAGLINE = "把属于塞壬唱片的音律，更便捷的存入你的本地曲库。"
 INFO_AUTHOR = "Karinnn"
 INFO_DISCLAIMER = (
     ("免责声明：", "本工具是非官方粉丝作品，"),
+    "仅供学习用途，请在24小时内删除",
     ("", "与 HyperGryph、上海鹰角网络科技有限公司无关。"),
     ("", "音乐版权归上海鹰角网络科技有限公司和艺术家们所有。"),
 )
@@ -2319,7 +2320,11 @@ def _render_info_overlay(
     add_centered([("modal", INFO_TAGLINE)])
     add_centered([("modal.dim", "作者："), ("modal.title", INFO_AUTHOR)])
     add_blank()
-    for label, text in INFO_DISCLAIMER:
+    for item in INFO_DISCLAIMER:
+        if isinstance(item, str):
+            add_centered([("modal.dim", item)])
+            continue
+        label, text = item
         segments: list[tuple[str, str]] = []
         if label:
             segments.append(("modal.title", label))
