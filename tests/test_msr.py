@@ -18,6 +18,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -281,6 +282,16 @@ def type_text(ui: msr.CollectorUI, text: str) -> None:
 
 
 class HelperTests(unittest.TestCase):
+    def test_application_root_in_source_and_frozen_modes(self):
+        self.assertEqual(msr.ROOT_DIR, msr._application_root())
+        self.assertEqual(msr.ROOT_DIR, Path(msr.__file__).resolve().parent)
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "portable" / "MSR-Audio-Collector.exe"
+            with mock.patch.object(msr.sys, "frozen", True, create=True), mock.patch.object(
+                msr.sys, "executable", str(exe)
+            ):
+                self.assertEqual(msr._application_root(), exe.parent.resolve())
+
     def test_sanitize_component_windows_rules(self):
         self.assertEqual(msr.sanitize_component("a<b>c:d\"e/f\\g|h?i*j"), "a_b_c_d_e_f_g_h_i_j")
         self.assertEqual(msr.sanitize_component("  name.  "), "name")

@@ -116,6 +116,25 @@ python msr.py --out DIR --jobs N --theme pink
 
 `list` 只读本地索引；索引不存在或损坏时会提示先运行 `update`。
 
+## 构建 Windows exe
+
+仓库提供 PowerShell 构建脚本 [build.ps1](build.ps1)，在 Windows x64、Python 3.14 下使用 PyInstaller 6.20.0 打出单文件、带控制台的便携 exe；打包依赖单独固定在 [requirements-build.txt](requirements-build.txt)。运行依赖不包含 FFmpeg、libFLAC 或编译工具链。
+
+```powershell
+python -m pip install -r requirements-build.txt
+pwsh -File .\build.ps1
+```
+
+脚本会先跑离线测试，再打包并烟测最终 exe；`-InstallDependencies` 可让脚本自行安装构建依赖，`-SkipTests` 跳过打包前的测试，`-NoZip` 不生成压缩包。输出：
+
+- `dist\MSR-Audio-Collector.exe`：单文件可执行程序，需和 `dist\data` 放在一起分发。
+- `dist\data\index.json`：随包携带的目录快照，首次运行不需要先 `update`；目录或下载状态仍写到 exe 同级的 `dist\data`、`dist\downloads`。
+- `dist\MSR-Audio-Collector-v0.1.0-windows-x64.zip`：便携包，只含 exe、默认索引、README 和 LICENSE，不含你的设置或下载文件。
+
+可重复构建；脚本会清理 `build\pyinstaller` 中间目录并重新生成 exe、默认索引和压缩包，但不会递归清理 `dist\data` 或 `dist\downloads`，因此保留便携目录中已有的设置与音频。`build\`、`dist\` 是生成物，不提交到仓库。
+
+**平台说明：** 当前只构建和实测了 Windows x64 版本。源代码使用 `pathlib`、`requests`、`prompt-toolkit` 和 `mutagen`，没有发现 Windows 专属 API，理论上可在 Linux 安装 Python 3.14 和 `requirements.txt` 后尝试运行源码；但尚未在 Linux 上实际运行测试，也没有 Linux 二进制包，因此目前不把 Linux 列为已验证支持平台。Windows exe 不能在 Linux 上直接运行。
+
 ## 元数据索引
 
 构建步骤：`/api/albums` + `/api/songs` 获取专辑与歌曲基础数据，再并发请求每张专辑的 `/api/album/<albumCid>/detail` 获取官方曲目顺序、简介等；单张详情失败会回退使用歌曲列表并给出警告，索引写入采用临时文件替换避免半截文件。
@@ -130,7 +149,7 @@ python msr.py --out DIR --jobs N --theme pink
 python -m unittest discover -s tests -v
 ```
 
-本次交付实测：44 个用例全部通过（含元数据标签写入/读回/失败清理、六套主题配色解析、切换持久化、保存失败降级、真实 prompt_toolkit 无头运行中主题即时生效，以及 `i` 信息弹窗的内容、尺寸、按键关闭和无头交互）；另外真实执行了全量索引构建（306 专辑 / 944 首），此前的冒烟下载 `697672` 的 58,547,290 字节 WAV 经 `ffprobe` 确认为有效 WAV（时长 201.95 秒）。冒烟下载的临时文件已清理，没有把整首音频留在仓库。
+本次交付实测：45 个用例全部通过（含元数据标签写入/读回/失败清理、六套主题配色解析、切换持久化、保存失败降级、真实 prompt_toolkit 无头运行中主题即时生效、`i` 信息弹窗的内容/尺寸/按键关闭/无头交互，以及源码与 PyInstaller 冻结根目录解析）；另外真实执行了全量索引构建（306 专辑 / 944 首），此前的冒烟下载 `697672` 的 58,547,290 字节 WAV 经 `ffprobe` 确认为有效 WAV（时长 201.95 秒）。冒烟下载的临时文件已清理，没有把整首音频留在仓库。
 
 补做自动标签后的真实联网验证：用当前脚本重新下载歌曲 `514597`（`Falling Down into Dreamland`）到临时目录，36,865,546 字节的成品自动带 ID3v2.3 标签及上述 `COMM` 备注；`ffprobe` 正确读出标题、专辑、曲目/专辑艺人、曲序和备注，音频流仍为 `pcm_s24le` / 48 kHz / 双声道 / 128 秒。成品与升级前下载的同曲 WAV 的 `data` 块 SHA-256 完全一致，原有 WAV 未被改写，临时成品已清理。
 

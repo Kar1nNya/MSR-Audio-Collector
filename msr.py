@@ -49,7 +49,16 @@ APP_NAME = "MSR Audio Collector"
 APP_VERSION = "0.1.0"
 TOOL_CREDIT = "MSR-Audio-Collector"
 METADATA_VERSION = 1
-ROOT_DIR = Path(__file__).resolve().parent
+
+
+def _application_root() -> Path:
+    """返回可写数据的根目录：源码运行取脚本目录，打包后取 exe 所在目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+ROOT_DIR = _application_root()
 DATA_DIR = ROOT_DIR / "data"
 DEFAULT_DOWNLOAD_DIR = ROOT_DIR / "downloads"
 INDEX_FILE = DATA_DIR / "index.json"
