@@ -29,7 +29,7 @@ cd MSR-Audio-Collector
 # 4) 指定本次的下载目录 / 并发数
 ```
 
-- 元数据索引：`data/index.json`；下载目录设置：`data/settings.json`；默认下载目录：`downloads\`。
+- 元数据索引：`data/index.json`；下载目录与主题设置：`data/settings.json`；默认下载目录：`downloads\`。
 - 索引只在 TUI 按 `u` 时更新，启动、选择、下载都不会自动刷新索引。
 
 ## TUI 操作
@@ -44,6 +44,7 @@ cd MSR-Audio-Collector
 | `/` | 筛选当前面板，空格分隔多个关键词（专辑名、艺人、曲名、专辑内曲名） |
 | `Esc` | 在浏览状态清除筛选；关闭弹窗 / 退出下载结果页前先看下面说明 |
 | `d` | 修改下载保存目录（已存在目录则复用，不存在会创建） |
+| `t` | 切换主题并保存：蓝色 → 红色 → 粉色 → 橙色 → 白色 → 绿色 → 蓝色 |
 | `u` | 手动从官网更新元数据索引（已有索引失败时保留旧索引） |
 | `?` 或 `h` | 打开按键帮助 |
 | `Enter` | 打开下载确认框；在确认框内再按一次 `Enter` 开始下载；在已结束的下载结果页按 `Enter` 返回 |
@@ -52,6 +53,19 @@ cd MSR-Audio-Collector
 | `q` | 浏览状态退出；在已结束的下载结果页返回 |
 
 下载界面会显示总进度、每首歌曲进度 / 速度 / 大小和成功、跳过、失败、取消、重试数量；失败的歌曲会明确显示原因。
+
+## 主题外观
+
+内置六套配色：**蓝色（默认）、红色、粉色、橙色、白色、绿色**。TUI 内按 `t` 立即切换并写入 `data/settings.json` 的 `theme` 字段，下次启动自动沿用；切换不会改动已保存的下载目录。成功、警告、失败、已勾选等状态色保持固定，便于辨认下载状态。
+
+也可以在本次启动时临时指定主题（优先级：`--theme` > 已保存设置 > 默认蓝色；命令行覆盖不会改写已保存值）：
+
+```powershell
+python msr.py --theme pink
+python msr.py --theme 粉色
+```
+
+`--theme` 接受 `blue` / `red` / `pink` / `orange` / `white` / `green`，也接受 `蓝色` / `红色` / `粉色` / `橙色` / `白色` / `绿色`（英文不区分大小写）。
 
 ## 下载行为
 
@@ -70,7 +84,8 @@ python msr.py                    启动 TUI
 python msr.py update             从官网手动更新 data/index.json
 python msr.py list [-s TEXT] [--songs]
                                  在本地索引中搜索专辑，--songs 同时显示曲目与 cid
-python msr.py --out DIR --jobs N [update|list ...]
+python msr.py --out DIR --jobs N --theme pink
+                                 启动 TUI；--theme 可填英文主题名或中文颜色名
 ```
 
 `list` 只读本地索引；索引不存在或损坏时会提示先运行 `update`。
@@ -89,7 +104,7 @@ python msr.py --out DIR --jobs N [update|list ...]
 python -m unittest discover -s tests -v
 ```
 
-本次交付实测：33 个用例全部通过；另外真实执行了全量索引构建（306 专辑 / 944 首）与下载 `697672` 的 58,547,290 字节 WAV，`ffprobe` 确认为有效 WAV（时长 201.95 秒）。冒烟下载的临时文件已清理，没有把整首音频留在仓库。
+本次交付实测：38 个用例全部通过（含六套主题配色解析、切换持久化、保存失败降级，以及真实 prompt_toolkit 无头运行中主题即时生效）；另外真实执行了全量索引构建（306 专辑 / 944 首）与下载 `697672` 的 58,547,290 字节 WAV，`ffprobe` 确认为有效 WAV（时长 201.95 秒）。冒烟下载的临时文件已清理，没有把整首音频留在仓库。
 
 ## 尚未实现 / 后续方向
 

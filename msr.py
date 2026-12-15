@@ -30,6 +30,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
@@ -52,6 +53,16 @@ API_BASE = "https://monster-siren.hypergryph.com/api"
 API_HOST = "monster-siren.hypergryph.com"
 SCHEMA_VERSION = 1
 DEFAULT_JOBS = 2
+DEFAULT_THEME = "blue"
+THEME_ORDER = ("blue", "red", "pink", "orange", "white", "green")
+THEME_LABELS = {
+    "blue": "蓝色",
+    "red": "红色",
+    "pink": "粉色",
+    "orange": "橙色",
+    "white": "白色",
+    "green": "绿色",
+}
 
 USER_AGENT = (
     f"{APP_NAME.replace(' ', '-')}/{APP_VERSION} "
@@ -267,6 +278,17 @@ def load_settings(path: Path) -> dict[str, Any]:
 
 def save_settings(path: Path, settings: dict[str, Any]) -> None:
     atomic_write_json(path, settings)
+
+
+def normalize_theme(value: Any) -> str | None:
+    """把设置或命令行中的主题名规范化为内部 ID；无效值返回 None。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().casefold()
+    for theme_id, label in THEME_LABELS.items():
+        if text in (theme_id, label.casefold()):
+            return theme_id
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1068,10 +1090,11 @@ HELP_LINES = [
     "  /                      在当前面板筛选；多个关键词用空格分隔（同时满足）",
     "                         专辑筛选也会匹配曲名与艺人；Esc 清除筛选",
     "",
-    "下载",
+    "下载与外观",
     "  d                      设置保存目录（相对路径以脚本所在目录为基准）",
     "  Enter                  确认并开始下载已选歌曲；下载中 Esc 取消（保留 .part）",
     "  u                      手动更新元数据索引；更新中 Esc 取消",
+    "  t                      切换主题：蓝色 / 红色 / 粉色 / 橙色 / 白色 / 绿色（自动保存）",
     "  q / Ctrl+C             退出",
 ]
 
@@ -1128,6 +1151,7 @@ class CollectorUI:
         jobs: int = DEFAULT_JOBS,
         client_factory: Callable[[], MsrClient] | None = None,
         update_workers: int = 4,
+        theme: str = DEFAULT_THEME,
     ) -> None:
         self.library = library
         self.index_path = Path(index_path)
@@ -1136,6 +1160,7 @@ class CollectorUI:
         self.jobs = max(1, int(jobs))
         self.client_factory = client_factory or (lambda: MsrClient())
         self.update_workers = max(1, int(update_workers))
+        self.theme = normalize_theme(theme) or DEFAULT_THEME
 
         self.mode = "browse"  # browse | input | confirm | help | downloading | updating
         self.focus = "albums"  # albums | tracks
@@ -1226,6 +1251,18 @@ class CollectorUI:
     def _set_message(self, text: str, level: str = "info") -> None:
         self.message = text
         self.message_level = level
+
+    def _cycle_theme(self) -> None:
+        index = THEME_ORDER.index(self.theme)
+        self.theme = THEME_ORDER[(index + 1) % len(THEME_ORDER)]
+        label = THEME_LABELS[self.theme]
+        settings = load_settings(self.settings_path)
+        settings["theme"] = self.theme
+        try:
+            save_settings(self.settings_path, settings)
+            self._set_message(f"主题已切换：{label}（已保存）", "ok")
+        except OSError as exc:
+            self._set_message(f"主题已切换：{label}（设置保存失败：{exc}）", "warn")
 
     def filtered_albums(self) -> list[Album]:
         if self.library is None:
@@ -1441,6 +1478,9 @@ class CollectorUI:
     def _key_browse(self, kind: str, data: str) -> str | None:
         if kind in ("q", "Q"):
             return "exit"
+        if kind in ("t", "T"):
+            self._cycle_theme()
+            return None
         if kind in ("tab", "c-i", "right", "left"):
             self.focus = "tracks" if self.focus == "albums" else "albums"
             return None
@@ -2045,7 +2085,7 @@ def _render_browse_base(ui: CollectorUI, width: int, height: int) -> list[list[t
     rows.append(blank)  # spacer at height-5
     rows.append(_status_line(ui, width))
     help1 = " ↑↓/jk 移动  Tab 切换  Space 勾选  a 全选  / 搜索  Esc 清除筛选  ? 帮助"
-    help2 = " c 清空已选  d 保存目录  Enter 下载  u 手动更新索引  q 退出"
+    help2 = " c 清空已选  d 目录  t 切换主题  Enter 下载  u 更新  q 退出"
     rows.extend(_footer_rows(ui, width, height, rows[-1], help1, help2)[1:])
     return rows
 
@@ -2510,55 +2550,193 @@ def screen_plain_text(rows: Sequence[Sequence[tuple[str, str]]]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _make_prompt_style():
+# 主题只换「氛围色」；成功 / 警告 / 失败 / 已勾选等状态色保持固定，避免语义混淆。
+# blue 是初版配色，所有 token 与最初逐条写死的颜色完全一致。
+_THEME_TOKENS: dict[str, dict[str, str]] = {
+    "blue": {
+        "bg": "#0b1220",
+        "fg": "#d7e0ee",
+        "accent": "#38bdf8",
+        "on_accent": "#082f49",
+        "banner_bg": "#0ea5e9",
+        "banner_right": "#075985",
+        "accent_light": "#7dd3fc",
+        "title": "#7b90ab",
+        "meta": "#6b7f9b",
+        "meta_right": "#52657f",
+        "help": "#5f7691",
+        "border": "#33475f",
+        "divider": "#26364d",
+        "dim": "#7c93ad",
+        "modal_bg": "#162235",
+        "modal_fg": "#e2e8f0",
+        "status_bg": "#111d30",
+        "status_fg": "#cbd5e1",
+        "skipped": "#a3b3c7",
+    },
+    "red": {
+        "bg": "#190b10",
+        "fg": "#ffe4e6",
+        "accent": "#f43f5e",
+        "on_accent": "#23050c",
+        "banner_bg": "#f43f5e",
+        "banner_right": "#4c0519",
+        "accent_light": "#fda4af",
+        "title": "#d4a0aa",
+        "meta": "#b88c98",
+        "meta_right": "#906a76",
+        "help": "#a17a86",
+        "border": "#5b3340",
+        "divider": "#3d252d",
+        "dim": "#cfa6af",
+        "modal_bg": "#2a151d",
+        "modal_fg": "#ffe4e6",
+        "status_bg": "#251219",
+        "status_fg": "#fecdd3",
+        "skipped": "#e0bdc5",
+    },
+    "pink": {
+        "bg": "#1b0f1a",
+        "fg": "#fce7f3",
+        "accent": "#f472b6",
+        "on_accent": "#3b0a21",
+        "banner_bg": "#ec4899",
+        "banner_right": "#500724",
+        "accent_light": "#f9a8d4",
+        "title": "#d3a0bd",
+        "meta": "#b58ea8",
+        "meta_right": "#906c83",
+        "help": "#a4839b",
+        "border": "#5b3049",
+        "divider": "#3d2232",
+        "dim": "#d0a5c0",
+        "modal_bg": "#2b1727",
+        "modal_fg": "#fdf2f8",
+        "status_bg": "#261321",
+        "status_fg": "#fbcfe8",
+        "skipped": "#dfc0d4",
+    },
+    "orange": {
+        "bg": "#1a120b",
+        "fg": "#ffedd5",
+        "accent": "#fb923c",
+        "on_accent": "#431407",
+        "banner_bg": "#f97316",
+        "banner_right": "#7c2d12",
+        "accent_light": "#fdba74",
+        "title": "#d5a67e",
+        "meta": "#b79678",
+        "meta_right": "#94745a",
+        "help": "#a6876e",
+        "border": "#5b3922",
+        "divider": "#3d281b",
+        "dim": "#d4ae8c",
+        "modal_bg": "#2b1c12",
+        "modal_fg": "#fff7ed",
+        "status_bg": "#261910",
+        "status_fg": "#fed7aa",
+        "skipped": "#e0c3a9",
+    },
+    "white": {
+        "bg": "#0c1118",
+        "fg": "#f1f5f9",
+        "accent": "#e2e8f0",
+        "on_accent": "#111827",
+        "banner_bg": "#cbd5e1",
+        "banner_right": "#334155",
+        "accent_light": "#ffffff",
+        "title": "#aebccd",
+        "meta": "#94a3b8",
+        "meta_right": "#76869b",
+        "help": "#8696ab",
+        "border": "#475569",
+        "divider": "#293442",
+        "dim": "#cbd5e1",
+        "modal_bg": "#1b2533",
+        "modal_fg": "#f8fafc",
+        "status_bg": "#18222e",
+        "status_fg": "#e2e8f0",
+        "skipped": "#cbd5e1",
+    },
+    "green": {
+        "bg": "#071917",
+        "fg": "#d1fae5",
+        "accent": "#34d399",
+        "on_accent": "#042f22",
+        "banner_bg": "#10b981",
+        "banner_right": "#064e3b",
+        "accent_light": "#6ee7b7",
+        "title": "#86c9ae",
+        "meta": "#6eaa94",
+        "meta_right": "#558877",
+        "help": "#64917f",
+        "border": "#245747",
+        "divider": "#183b31",
+        "dim": "#89c2ad",
+        "modal_bg": "#102b24",
+        "modal_fg": "#ecfdf5",
+        "status_bg": "#0c241d",
+        "status_fg": "#a7f3d0",
+        "skipped": "#a6cdbb",
+    },
+}
+
+
+@lru_cache(maxsize=len(THEME_ORDER))
+def _cached_prompt_style(key: str):
     from prompt_toolkit.styles import Style
 
+    t = _THEME_TOKENS[key]
     return Style.from_dict(
         {
-            "": "bg:#0b1220 #d7e0ee",
-            "base": "bg:#0b1220 #d7e0ee",
-            "banner": "bg:#0ea5e9 #082f49 bold",
-            "banner.right": "bg:#0ea5e9 #075985",
-            "meta": "bg:#0b1220 #6b7f9b",
-            "meta.right": "bg:#0b1220 #52657f",
-            "border": "bg:#0b1220 #33475f",
-            "border.focus": "bg:#0b1220 #38bdf8",
-            "title": "bg:#0b1220 #7b90ab",
-            "title.focus": "bg:#0b1220 #7dd3fc bold",
-            "row": "bg:#0b1220 #d7e0ee",
-            "row.selected": "bg:#0b1220 #86efac",
-            "row.partial": "bg:#0b1220 #fcd34d",
-            "row.dim": "bg:#0b1220 #7c93ad",
-            "cursor": "bg:#38bdf8 #082f49 bold",
+            "": f"bg:{t['bg']} {t['fg']}",
+            "base": f"bg:{t['bg']} {t['fg']}",
+            "banner": f"bg:{t['banner_bg']} {t['on_accent']} bold",
+            "banner.right": f"bg:{t['banner_bg']} {t['banner_right']}",
+            "meta": f"bg:{t['bg']} {t['meta']}",
+            "meta.right": f"bg:{t['bg']} {t['meta_right']}",
+            "border": f"bg:{t['bg']} {t['border']}",
+            "border.focus": f"bg:{t['bg']} {t['accent']}",
+            "title": f"bg:{t['bg']} {t['title']}",
+            "title.focus": f"bg:{t['bg']} {t['accent_light']} bold",
+            "row": f"bg:{t['bg']} {t['fg']}",
+            "row.selected": f"bg:{t['bg']} #86efac",
+            "row.partial": f"bg:{t['bg']} #fcd34d",
+            "row.dim": f"bg:{t['bg']} {t['dim']}",
+            "cursor": f"bg:{t['accent']} {t['on_accent']} bold",
             "cursor.selected": "bg:#22c55e #052e16 bold",
             "cursor.partial": "bg:#fbbf24 #451a03 bold",
-            "status": "bg:#111d30 #cbd5e1",
-            "status.ok": "bg:#111d30 #4ade80",
-            "status.warn": "bg:#111d30 #fbbf24",
-            "status.error": "bg:#111d30 #fb7185",
-            "status.accent": "bg:#111d30 #38bdf8 bold",
-            "status.muted": "bg:#111d30 #6b7f9b",
-            "help": "bg:#0b1220 #5f7691",
-            "modal": "bg:#162235 #e2e8f0",
-            "modal.border": "bg:#162235 #38bdf8",
-            "modal.title": "bg:#162235 #7dd3fc bold",
-            "modal.dim": "bg:#162235 #7c93ad",
-            "modal.accent": "bg:#162235 #4ade80 bold",
-            "modal.error": "bg:#162235 #fb7185",
-            "modal.cursor": "bg:#38bdf8 #082f49",
-            "modal.prompt": "bg:#162235 #38bdf8 bold",
-            "bar.done": "bg:#0b1220 #38bdf8",
-            "bar.done.ok": "bg:#0b1220 #4ade80",
-            "bar.empty": "bg:#0b1220 #26364d",
-            "divider": "bg:#0b1220 #26364d",
-            "dl.pending": "bg:#0b1220 #7c93ad",
-            "dl.downloading": "bg:#0b1220 #7dd3fc",
-            "dl.done": "bg:#0b1220 #4ade80",
-            "dl.skipped": "bg:#0b1220 #a3b3c7",
-            "dl.failed": "bg:#0b1220 #fb7185",
-            "dl.cancelled": "bg:#0b1220 #fbbf24",
+            "status": f"bg:{t['status_bg']} {t['status_fg']}",
+            "status.ok": f"bg:{t['status_bg']} #4ade80",
+            "status.warn": f"bg:{t['status_bg']} #fbbf24",
+            "status.error": f"bg:{t['status_bg']} #fb7185",
+            "status.accent": f"bg:{t['status_bg']} {t['accent']} bold",
+            "status.muted": f"bg:{t['status_bg']} {t['meta']}",
+            "help": f"bg:{t['bg']} {t['help']}",
+            "modal": f"bg:{t['modal_bg']} {t['modal_fg']}",
+            "modal.border": f"bg:{t['modal_bg']} {t['accent']}",
+            "modal.title": f"bg:{t['modal_bg']} {t['accent_light']} bold",
+            "modal.dim": f"bg:{t['modal_bg']} {t['dim']}",
+            "modal.accent": f"bg:{t['modal_bg']} #4ade80 bold",
+            "modal.error": f"bg:{t['modal_bg']} #fb7185",
+            "modal.cursor": f"bg:{t['accent']} {t['on_accent']}",
+            "modal.prompt": f"bg:{t['modal_bg']} {t['accent']} bold",
+            "bar.done": f"bg:{t['bg']} {t['accent']}",
+            "bar.done.ok": f"bg:{t['bg']} #4ade80",
+            "bar.empty": f"bg:{t['bg']} {t['divider']}",
+            "divider": f"bg:{t['bg']} {t['divider']}",
+            "dl.pending": f"bg:{t['bg']} {t['dim']}",
+            "dl.downloading": f"bg:{t['bg']} {t['accent_light']}",
+            "dl.done": f"bg:{t['bg']} #4ade80",
+            "dl.skipped": f"bg:{t['bg']} {t['skipped']}",
+            "dl.failed": f"bg:{t['bg']} #fb7185",
+            "dl.cancelled": f"bg:{t['bg']} #fbbf24",
         }
     )
+
+
+def _make_prompt_style(theme: str = DEFAULT_THEME):
+    return _cached_prompt_style(normalize_theme(theme) or DEFAULT_THEME)
 
 
 def build_app(ui: CollectorUI, *, input=None, output=None):
@@ -2568,6 +2746,7 @@ def build_app(ui: CollectorUI, *, input=None, output=None):
     from prompt_toolkit.keys import Keys
     from prompt_toolkit.layout import Layout, Window
     from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.styles import DynamicStyle
 
     kb = KeyBindings()
 
@@ -2602,7 +2781,7 @@ def build_app(ui: CollectorUI, *, input=None, output=None):
     kwargs: dict[str, Any] = dict(
         layout=Layout(window),
         key_bindings=kb,
-        style=_make_prompt_style(),
+        style=DynamicStyle(lambda: _make_prompt_style(ui.theme)),
         full_screen=True,
         mouse_support=False,
         refresh_interval=0.1,
@@ -2711,11 +2890,17 @@ def _resolve_initial_dir(raw: str | Path | None, settings: dict[str, Any]) -> Pa
         return path
 
 
+def _resolve_initial_theme(raw: str | None, settings: dict[str, Any]) -> str:
+    """启动主题优先级：本次命令行参数 > 已保存的设置 > 默认蓝色。"""
+    return normalize_theme(raw) or normalize_theme(settings.get("theme")) or DEFAULT_THEME
+
+
 def run_tui(
     *,
     data_dir: Path = DATA_DIR,
     out: str | None = None,
     jobs: int = DEFAULT_JOBS,
+    theme: str | None = None,
     client_factory: Callable[[], MsrClient] | None = None,
 ) -> int:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -2732,6 +2917,7 @@ def run_tui(
         index_error = str(exc)
     settings = load_settings(settings_path)
     download_dir = _resolve_initial_dir(out, settings)
+    selected_theme = _resolve_initial_theme(theme, settings)
     ui = CollectorUI(
         library,
         index_path=index_path,
@@ -2739,6 +2925,7 @@ def run_tui(
         download_dir=download_dir,
         jobs=jobs,
         client_factory=client_factory,
+        theme=selected_theme,
     )
     if index_error:
         ui._set_message(f"索引读取失败：{index_error}", "error")
@@ -2762,6 +2949,14 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def _theme_arg(text: str) -> str:
+    theme = normalize_theme(text)
+    if theme is None:
+        labels = " / ".join(THEME_ORDER)
+        raise argparse.ArgumentTypeError(f"未知主题，可选：{labels}（或对应中文名）")
+    return theme
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="msr.py",
@@ -2774,12 +2969,22 @@ def build_parser() -> argparse.ArgumentParser:
             "  python msr.py list -s 午夜          在本地索引中搜索专辑\n"
             "  python msr.py --out D:\\Music\\MSR    启动 TUI 并指定保存目录\n"
             "  python msr.py --jobs 3             并发下载数（默认 2，范围 1-8）\n"
+            "  python msr.py --theme pink         指定启动主题（红 / 粉 / 橙 / 白 / 绿 / 蓝）\n"
+            "                                     TUI 内按 t 切换并自动保存，下次启动沿用\n"
             "\n"
             "当前仅下载官网 WAV 原文件；FFmpeg / FLAC 工具暂不调用。\n"
         ),
     )
     parser.add_argument("--out", metavar="DIR", default=None, help="下载保存目录（仅本次启动；TUI 中按 d 可修改并记住）")
     parser.add_argument("--jobs", type=_positive_int, default=DEFAULT_JOBS, help=f"并发下载数（默认 {DEFAULT_JOBS}，范围 1-8）")
+    parser.add_argument(
+        "--theme",
+        metavar="THEME",
+        default=None,
+        type=_theme_arg,
+        choices=THEME_ORDER,
+        help="启动主题：blue/red/pink/orange/white/green，或 蓝色/红色/粉色/橙色/白色/绿色（仅本次覆盖；TUI 内按 t 保存）",
+    )
     parser.add_argument("--data-dir", default=None, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("update", help="手动从官网更新本地元数据索引（data/index.json）")
@@ -2803,7 +3008,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_update(data_dir)
         if args.command == "list":
             return cmd_list(data_dir, args.search, args.songs)
-        return run_tui(data_dir=data_dir, out=args.out, jobs=args.jobs)
+        return run_tui(data_dir=data_dir, out=args.out, jobs=args.jobs, theme=args.theme)
     except MsrError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1

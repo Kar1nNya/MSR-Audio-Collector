@@ -10,7 +10,7 @@
 4. **`/api/songs` 顺序不是专辑官方曲序**。官方顺序取自 `/api/album/<cid>/detail` 的 `songs`；文件名两位数前缀和单集内顺序以详情为准。详情失败时回退到 `/api/songs` 的相对顺序并发出警告；专辑详情里没有的歌曲按 `/api/songs` 的 albumCid 归入对应专辑，`albumCid` 找不到专辑的孤儿歌曲归入合成的“未归类专辑”（cid 使用原 `albumCid`，缺失时用 `unassigned-<歌曲cid>`）。同专辑同名曲必须保留序号区分（如专辑 4508 的两首“意难平”）。
 5. **艺人字段不统一**：`/api/albums` 用 `artistes`，`/api/songs` 曲目用 `artists`，专辑详情内曲目用 `artistes`，`/api/song/<cid>` 用 `artists`；专辑详情没有直接的专辑艺人字段。实现以 `/api/albums` 的 `artistes` 为专辑艺人并回退到详情的 `artistes`/`artists`，曲目艺人以详情的 `artistes`/`artists` 优先、缺失时回退 `/api/songs` 的 `artists`，统一规范化成 `Song.artists` / `Album.artists`，并去重空值。专辑名称可能带首尾空格（`/api/albums` 与详情可能有差异），索引内 `strip()`；显示和目录命名用规范化后的名称。
 6. **TUI 没有使用 Textual/Rich**。环境没有这些包，因此用已有依赖 `prompt-toolkit` + 自绘 `FormattedTextControl` 布局（`wcwidth` 计算中文宽度），`requirements.txt` 声明 `requests`、`prompt-toolkit`、`wcwidth`。这是对原“TUI 选择/保存目录”需求的实现选型补充，不改变需求。
-7. **索引适合单个 JSON 快照**（`data/index.json`，schema_version 1；`data/settings.json` 保存下载目录）。写入先写同目录临时文件、fsync 后 `os.replace` 原子替换，不提供跨进程文件锁。原“简单数据库/索引”无需 SQLite；`update` 只由用户显式运行命令或在 TUI 按 `u` 触发，没有自动更新定时器、没有启动时联网更新。设置目录 `download_dir` 校验/规范化后持久化，`--out` 为本次覆盖。
+7. **索引适合单个 JSON 快照**（`data/index.json`，schema_version 1；`data/settings.json` 保存下载目录与 TUI 主题）。写入先写同目录临时文件、fsync 后 `os.replace` 原子替换，不提供跨进程文件锁。原“简单数据库/索引”无需 SQLite；`update` 只由用户显式运行命令或在 TUI 按 `u` 触发，没有自动更新定时器、没有启动时联网更新。设置目录 `download_dir` 校验/规范化后持久化，`--out` 为本次覆盖；`theme` 保存主题 ID，`--theme` 为本次覆盖。
 8. **本阶段只拉 WAV 原档**，未调用 FFmpeg 9.0.1 或 FLAC 1.5.0；已确认安装路径但不在脚本里硬编码。README 原文提到的“转换格式和简单的元数据编辑”现明确标注为后续未实现功能，避免误导。自动重命名、专辑批量下载、手动目录/筛选/断点续传/取消均已实现。
 
 ## 实测数据与接口细节（2026-12-15，Asia/Shanghai）
@@ -26,8 +26,8 @@
 
 - 核心脚本仅一个文件 `msr.py`；下载状态机在 `download_one` / `DownloadManager`，校验 Content-Range 起始、200 回退全量、416 丢弃可疑 part 重试、429/5xx 等可重试状态带退避并刷新签名；完整字节数 + RIFF/WAVE 头通过后才替换成最终 `.wav`。已有有效 WAV 跳过；已有无效 WAV 不覆盖。取消/失败保留 `.part`，下次同路径自动续传。
 - 保存路径默认 `downloads\<清洗后的专辑名>\<序号> - <清洗后的歌名>.wav`；同名专辑目录冲突时加 ` [cid]`；清洗 Windows 非法字符、控制字符、首尾点/空格、Windows 保留名、长度限制；所有 cid 仍按字符串。
-- TUI：启动不联网；`u` 手动更新（失败保留旧索引，取消保留旧索引）；`d` 改并记住目录；`/` 筛选；空格按焦点选整张专辑或单曲；`a/c/Enter` 等见 README；`Ctrl+C` 在下载中仅请求取消、空闲退出；失败原因保留在结果页。
-- 测试 `tests/test_msr.py` 共 33 项全通过（`python -X utf8 -m unittest discover -s tests -v`）：本地 HTTP 模拟服务器，覆盖 fresh/skip/resume/416/503 刷新签名/HTML 假响应/截断续传/取消/并发管理/索引回退/真实 prompt_toolkit 无头按键与渲染尺寸。注意 requests `iter_content(262144)` 在服务端提前断流时可能整块抛 IncompleteRead；已收到的完整块会保留，测试用小 chunk_size 验证；若一块也没完整收到则 part 为 0 字节，下次从头下载，属于可接受的续传边界。
+- TUI：启动不联网；`u` 手动更新（失败保留旧索引，取消保留旧索引）；`d` 改并记住目录；`/` 筛选；空格按焦点选整张专辑或单曲；`a/c/Enter` 等见 README；`Ctrl+C` 在下载中仅请求取消、空闲退出；失败原因保留在结果页。主题为 blue（默认）/red/pink/orange/white/green 六套配色，按 `t` 循环立即生效并保存到 settings，`--theme` 可按英文 ID 或中文颜色名覆盖启动主题；用 `DynamicStyle` 实现即时切换，`Style` 按规范化主题 ID 缓存。
+- 测试 `tests/test_msr.py` 共 38 项全通过（`python -X utf8 -m unittest discover -s tests -v`）：本地 HTTP 模拟服务器，覆盖 fresh/skip/resume/416/503 刷新签名/HTML 假响应/截断续传/取消/并发管理/索引回退/真实 prompt_toolkit 无头按键与渲染尺寸，以及六套主题样式解析、切换持久化、保存失败降级和无头运行中主题即时生效。注意 requests `iter_content(262144)` 在服务端提前断流时可能整块抛 IncompleteRead；已收到的完整块会保留，测试用小 chunk_size 验证；若一块也没完整收到则 part 为 0 字节，下次从头下载，属于可接受的续传边界。
 
 ## 建议后续维护
 

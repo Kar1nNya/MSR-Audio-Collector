@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import contextlib
+import io
 import json
 import os
 import re
@@ -621,7 +623,7 @@ class UITests(unittest.TestCase):
             self.ui.manager = None
         self._td.cleanup()
 
-    def make_ui(self, library, client_factory=None):
+    def make_ui(self, library, client_factory=None, theme=msr.DEFAULT_THEME):
         return msr.CollectorUI(
             library,
             index_path=self.index_path,
@@ -630,6 +632,7 @@ class UITests(unittest.TestCase):
             jobs=2,
             client_factory=client_factory or (lambda: msr.MsrClient()),
             update_workers=2,
+            theme=theme,
         )
 
     def wait_for(self, predicate, timeout=8.0):
@@ -640,6 +643,118 @@ class UITests(unittest.TestCase):
                 return True
             time.sleep(0.01)
         return False
+
+    # ---- theme ----
+
+    def test_theme_names_initial_priority_and_cli_argument(self):
+        self.assertEqual(msr.DEFAULT_THEME, "blue")
+        self.assertEqual(msr.THEME_ORDER, ("blue", "red", "pink", "orange", "white", "green"))
+        for theme_id in msr.THEME_ORDER:
+            label = msr.THEME_LABELS[theme_id]
+            self.assertEqual(msr.normalize_theme(theme_id), theme_id)
+            self.assertEqual(msr.normalize_theme(f" {theme_id.upper()} "), theme_id)
+            self.assertEqual(msr.normalize_theme(label), theme_id)
+            self.assertEqual(msr.normalize_theme(f" {label} "), theme_id)
+        for invalid in (None, 123, "", "   ", "purple", "红"):
+            self.assertIsNone(msr.normalize_theme(invalid))
+
+        self.assertEqual(msr._resolve_initial_theme(None, {}), "blue")
+        self.assertEqual(msr._resolve_initial_theme(None, {"theme": "green"}), "green")
+        self.assertEqual(msr._resolve_initial_theme(None, {"theme": "not-a-theme"}), "blue")
+        self.assertEqual(msr._resolve_initial_theme(None, {"theme": 7}), "blue")
+        self.assertEqual(msr._resolve_initial_theme("粉色", {"theme": "green"}), "pink")
+        self.assertEqual(msr._resolve_initial_theme("WHITE", {"theme": "green"}), "white")
+        self.assertEqual(msr._resolve_initial_theme("pink", {}), "pink")
+
+        parser = msr.build_parser()
+        for raw in ("pink", "pink", "粉色", "RED", "orange", "白色", "green"):
+            with self.subTest(raw=raw):
+                args = parser.parse_args(["--theme", raw])
+                self.assertEqual(msr.normalize_theme(args.theme), msr.normalize_theme(raw))
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--theme", "purple"])
+
+    def test_all_theme_styles_parse_are_distinct_and_blue_matches_original(self):
+        default_style = msr._make_prompt_style()
+        blue_style = msr._make_prompt_style("blue")
+        blue_attrs = {name: attrs for name, attrs in blue_style.style_rules}
+        self.assertEqual(default_style.style_rules, blue_style.style_rules)
+        # 初版固定配色；蓝色主题必须逐项保持，避免默认外观回归。
+        self.assertEqual(blue_attrs["base"], "bg:#0b1220 #d7e0ee")
+        self.assertEqual(blue_attrs["banner"], "bg:#0ea5e9 #082f49 bold")
+        self.assertEqual(blue_attrs["cursor"], "bg:#38bdf8 #082f49 bold")
+        self.assertEqual(blue_attrs["status.accent"], "bg:#111d30 #38bdf8 bold")
+        self.assertEqual(blue_attrs["modal"], "bg:#162235 #e2e8f0")
+        self.assertEqual(blue_attrs["dl.downloading"], "bg:#0b1220 #7dd3fc")
+        self.assertEqual(blue_attrs["status.ok"], "bg:#111d30 #4ade80")
+        self.assertEqual(blue_attrs["dl.failed"], "bg:#0b1220 #fb7185")
+
+        expected_keys = set(blue_attrs)
+        rendered_rules = set()
+        for theme_id in msr.THEME_ORDER:
+            tokens = msr._THEME_TOKENS[theme_id]
+            style = msr._make_prompt_style(theme_id)
+            self.assertIs(style, msr._make_prompt_style(theme_id))  # 缓存，避免每帧重建 Style
+            self.assertEqual({name for name, _ in style.style_rules}, expected_keys)
+            rendered_rules.add(tuple(style.style_rules))
+            cursor = style.get_attrs_for_style_str("class:cursor")
+            self.assertEqual(cursor.bgcolor, tokens["accent"].lstrip("#"))
+            self.assertEqual(cursor.color, tokens["on_accent"].lstrip("#"))
+            self.assertTrue(cursor.bold)
+            self.assertEqual(style.get_attrs_for_style_str("class:status.ok").color, "4ade80")
+            self.assertEqual(style.get_attrs_for_style_str("class:status.error").color, "fb7185")
+            self.assertEqual(style.get_attrs_for_style_str("class:row.selected").color, "86efac")
+        self.assertEqual(len(rendered_rules), len(msr.THEME_ORDER))
+        self.assertEqual(msr._make_prompt_style("未知主题").style_rules, blue_style.style_rules)
+        self.assertIs(msr._make_prompt_style("RED"), msr._make_prompt_style("red"))
+
+    def test_theme_key_cycles_wraps_and_persists_without_clobbering(self):
+        ui = self.ui
+        original_settings = {"download_dir": str(self.out_dir), "keep_me": "value"}
+        msr.save_settings(self.settings_path, original_settings)
+        expected_order = ["blue", "red", "pink", "orange", "white", "green", "blue"]
+        self.assertEqual(ui.theme, "blue")
+        for theme_id in expected_order[1:]:
+            send_key(ui, "t")
+            self.assertEqual(ui.theme, theme_id)
+            self.assertEqual(ui.mode, "browse")
+            self.assertEqual(ui.message_level, "ok")
+            self.assertIn(msr.THEME_LABELS[theme_id], ui.message)
+            self.assertIn("已保存", ui.message)
+            saved = msr.load_settings(self.settings_path)
+            self.assertEqual(saved["theme"], theme_id)
+            self.assertEqual(saved["download_dir"], original_settings["download_dir"])
+            self.assertEqual(saved["keep_me"], "value")
+
+        send_key(ui, "T")
+        self.assertEqual(ui.theme, "red")
+        self.assertEqual(msr.load_settings(self.settings_path)["theme"], "red")
+        restored_theme = msr._resolve_initial_theme(None, msr.load_settings(self.settings_path))
+        restored = self.make_ui(make_ui_library(), theme=restored_theme)
+        self.assertEqual(restored.theme, "red")
+        self.assertEqual(self.make_ui(make_ui_library(), theme="粉色").theme, "pink")
+        self.assertEqual(self.make_ui(make_ui_library(), theme="无效值").theme, "blue")
+
+    def test_theme_key_save_failure_keeps_switched_theme_and_warns(self):
+        # 把设置路径占成目录，迫使保存失败；UI 仍应临时应用新主题。
+        self.settings_path.parent.mkdir(parents=True)
+        self.settings_path.mkdir()
+        send_key(self.ui, "t")
+        self.assertEqual(self.ui.theme, "red")
+        self.assertEqual(self.ui.message_level, "warn")
+        self.assertIn("设置保存失败", self.ui.message)
+        send_key(self.ui, "t")
+        self.assertEqual(self.ui.theme, "pink")
+
+    def test_theme_help_and_footer_are_visible(self):
+        rendered = msr.screen_plain_text(msr.render_screen(self.ui, 100, 30))
+        self.assertIn("t 切换主题", rendered)
+        send_key(self.ui, "h")
+        self.assertEqual(self.ui.mode, "help")
+        rendered = msr.screen_plain_text(msr.render_screen(self.ui, 100, 30))
+        self.assertIn("切换主题", rendered)
+        self.assertIn("蓝色 / 红色 / 粉色 / 橙色 / 白色 / 绿色", rendered)
 
     # ---- selection / navigation ----
 
@@ -1048,6 +1163,14 @@ class UITests(unittest.TestCase):
             try:
                 time.sleep(0.25)
                 self.assertTrue(thread.is_alive())
+                self.assertEqual(app.style.get_attrs_for_style_str("class:cursor").bgcolor, "38bdf8")
+                inp.send_text("t")
+                deadline = time.monotonic() + 2.0
+                while ui.theme == "blue" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(ui.theme, "red")
+                self.assertEqual(app.style.get_attrs_for_style_str("class:cursor").bgcolor, "f43f5e")
+                self.assertEqual(app.style.get_attrs_for_style_str("class:banner").bgcolor, "f43f5e")
                 inp.send_text("j q")
                 thread.join(timeout=6)
             finally:
@@ -1061,6 +1184,7 @@ class UITests(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(ui.album_cursor, 1)
             self.assertEqual(ui.selected, {"200001", "200002"})
+            self.assertEqual(msr.load_settings(self.settings_path)["theme"], "red")
 
 
 if __name__ == "__main__":
