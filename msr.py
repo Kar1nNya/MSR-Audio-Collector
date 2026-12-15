@@ -1095,8 +1095,26 @@ HELP_LINES = [
     "  Enter                  确认并开始下载已选歌曲；下载中 Esc 取消（保留 .part）",
     "  u                      手动更新元数据索引；更新中 Esc 取消",
     "  t                      切换主题：蓝色 / 红色 / 粉色 / 橙色 / 白色 / 绿色（自动保存）",
+    "  i                      查看项目信息、作者与免责声明",
     "  q / Ctrl+C             退出",
 ]
+
+# 信息弹窗使用的 ASCII 字标（digital 风格），按两行排版以适配 72 列的最小终端。
+INFO_ART = (
+    "+-+-+-+-+-+-+-+ +-+-+-+-+-+",
+    "|M|o|n|s|t|e|r| |S|i|r|e|n|",
+    "+-+-+-+-+-+-+-+ +-+-+-+-+-+",
+    "+-+-+-+-+-+-+-+-+-+ +-+-+-+-+-+ +-+-+-+-+-+-+-+-+",
+    "|R|e|c|o|r|d|s| |A|u|d|i|o| |C|o|l|l|e|c|t|o|r|",
+    "+-+-+-+-+-+-+-+-+-+ +-+-+-+-+-+ +-+-+-+-+-+-+-+-+",
+)
+INFO_TAGLINE = "把塞壬唱片的 WAV 原档，收藏进你的本地曲库。"
+INFO_AUTHOR = "Karinnn"
+INFO_DISCLAIMER = (
+    ("免责声明：", "本工具是非官方粉丝作品，"),
+    ("", "与 HyperGryph、上海鹰角网络科技有限公司无关。"),
+    ("", "音乐版权归上海鹰角网络科技有限公司和艺术家们所有。"),
+)
 
 
 class BackgroundUpdate:
@@ -1162,7 +1180,7 @@ class CollectorUI:
         self.update_workers = max(1, int(update_workers))
         self.theme = normalize_theme(theme) or DEFAULT_THEME
 
-        self.mode = "browse"  # browse | input | confirm | help | downloading | updating
+        self.mode = "browse"  # browse | input | confirm | help | info | downloading | updating
         self.focus = "albums"  # albums | tracks
         self.album_cursor = 0
         self.track_cursor = 0
@@ -1364,6 +1382,10 @@ class CollectorUI:
             if kind in ("escape", "c-m", "c-j", "?", "q", "Q") or data in ("\r", "\n"):
                 self.mode = "browse"
             return None
+        if self.mode == "info":
+            if kind in ("escape", "c-m", "c-j", "enter", "i", "I", "q", "Q") or data in ("\r", "\n"):
+                self.mode = "browse"
+            return None
         if self.mode == "downloading":
             self._key_downloading(kind, data)
             return None
@@ -1489,6 +1511,9 @@ class CollectorUI:
             return None
         if kind == "?" or kind == "h":
             self.mode = "help"
+            return None
+        if kind in ("i", "I"):
+            self.mode = "info"
             return None
         if kind == "u":
             self.mode = "updating"
@@ -1813,17 +1838,14 @@ def _ensure_visible(cursor: int, top: int, count: int, height: int) -> int:
 
 def _header_rows(ui: CollectorUI, width: int, suffix: str = "") -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     library = ui.library
+    left = f"  ▸ {APP_NAME}"
     if library is not None:
         stats = f"{len(library.albums)} 专辑 / {library.song_count} 曲目"
-        left = f"  ▸ {APP_NAME}  ·  塞壬唱片音频采集"
         right = f" {stats} "
         meta_left = f" 元数据更新于 {format_local_time(library.updated_at)}  ·  仅按 u 手动更新"
-        meta_right = " 仅下载 WAV 原档 "
     else:
-        left = f"  ▸ {APP_NAME}  ·  塞壬唱片音频采集"
         right = " 尚无索引 "
         meta_left = " 尚未建立元数据索引  ·  按 u 手动拉取官网目录（联网）"
-        meta_right = " 仅下载 WAV 原档 "
     if suffix:
         left = f"  ▸ {APP_NAME}  ·  {suffix}"
 
@@ -1837,12 +1859,7 @@ def _header_rows(ui: CollectorUI, width: int, suffix: str = "") -> tuple[list[tu
     row0.fill("banner")
 
     row1 = LineBuilder(width, "meta")
-    mr = fit_prefix(meta_right, max(0, width // 3))
-    ml = fit_prefix(meta_left, max(0, width - display_width(mr)))
-    mgap = max(0, width - display_width(ml) - display_width(mr))
-    row1.add("meta", ml)
-    row1.add("meta", " " * mgap)
-    row1.add("meta.right", mr)
+    row1.add("meta", fit_prefix(meta_left, max(0, width)))
     row1.fill("meta")
     return row0.fragments(), row1.fragments()
 
@@ -2085,7 +2102,7 @@ def _render_browse_base(ui: CollectorUI, width: int, height: int) -> list[list[t
     rows.append(blank)  # spacer at height-5
     rows.append(_status_line(ui, width))
     help1 = " ↑↓/jk 移动  Tab 切换  Space 勾选  a 全选  / 搜索  Esc 清除筛选  ? 帮助"
-    help2 = " c 清空已选  d 目录  t 切换主题  Enter 下载  u 更新  q 退出"
+    help2 = " c 清空已选  d 目录  t 切换主题  i 信息  Enter 下载  u 更新  q 退出"
     rows.extend(_footer_rows(ui, width, height, rows[-1], help1, help2)[1:])
     return rows
 
@@ -2250,6 +2267,59 @@ def _render_help_overlay(
         b.fill("modal")
         content.append(b.fragments())
     overlay = _modal_frame("操作帮助", mw, content)
+    top = max(0, (height - len(overlay)) // 2)
+    left = max(0, (width - mw) // 2)
+    return overlay, top, left, mw
+
+
+def _render_info_overlay(
+    width: int, height: int
+) -> tuple[list[list[tuple[str, str]]], int, int, int]:
+    """项目信息 / 作者 / 免责声明；ASCII 字标右侧用弱化色标注版本信息。"""
+    mw = max(60, min(width - 4, 88))
+    inner_w = mw - 2
+    content: list[list[tuple[str, str]]] = []
+
+    def add_blank() -> None:
+        content.append(LineBuilder(inner_w, "modal").fill("modal").fragments())
+
+    def add_centered(segments: list[tuple[str, str]]) -> None:
+        used = sum(display_width(text) for _, text in segments)
+        b = LineBuilder(inner_w, "modal")
+        b.add("modal", " " * max(0, (inner_w - used) // 2))
+        for style, text in segments:
+            b.add(style, text)
+        b.fill("modal")
+        content.append(b.fragments())
+
+    art_w = max(display_width(line) for line in INFO_ART)
+    art_left = max(0, (inner_w - art_w) // 2)
+    version = f"v{APP_VERSION}"
+    for index, line in enumerate(INFO_ART):
+        b = LineBuilder(inner_w, "modal")
+        b.add("modal.title", " " * art_left + line)
+        if index == len(INFO_ART) - 1:
+            # 终端无法真正改变字号，用弱化色把版本信息放在字标右下方，形成次级视觉层级。
+            b.add("modal", "  ")
+            b.add("modal.dim", version)
+        b.fill("modal")
+        content.append(b.fragments())
+
+    add_blank()
+    add_centered([("modal", INFO_TAGLINE)])
+    add_centered([("modal.dim", "作者："), ("modal.title", INFO_AUTHOR)])
+    add_blank()
+    for label, text in INFO_DISCLAIMER:
+        segments: list[tuple[str, str]] = []
+        if label:
+            segments.append(("modal.title", label))
+        if text:
+            segments.append(("modal.dim", text))
+        add_centered(segments)
+    add_blank()
+    add_centered([("modal.dim", "按 Esc / Enter / i 返回")])
+
+    overlay = _modal_frame(f"关于 · {APP_NAME}", mw, content)
     top = max(0, (height - len(overlay)) // 2)
     left = max(0, (width - mw) // 2)
     return overlay, top, left, mw
@@ -2533,6 +2603,9 @@ def render_screen(ui: CollectorUI, width: int, height: int) -> list[list[tuple[s
         _overlay_on_screen(screen, overlay, top, left, width)
     elif ui.mode == "help":
         overlay, top, left, mw = _render_help_overlay(width, height)
+        _overlay_on_screen(screen, overlay, top, left, width)
+    elif ui.mode == "info":
+        overlay, top, left, mw = _render_info_overlay(width, height)
         _overlay_on_screen(screen, overlay, top, left, width)
     elif ui.mode == "updating":
         overlay, top, left, mw = _render_update_overlay(ui, width, height)

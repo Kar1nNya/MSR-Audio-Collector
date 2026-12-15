@@ -756,6 +756,69 @@ class UITests(unittest.TestCase):
         self.assertIn("切换主题", rendered)
         self.assertIn("蓝色 / 红色 / 粉色 / 橙色 / 白色 / 绿色", rendered)
 
+    # ---- header / project info ----
+
+    def test_browse_header_omits_redundant_slogans_and_lists_info_hint(self):
+        for library in (make_ui_library(), None):
+            with self.subTest(library=library is not None):
+                ui = self.make_ui(library)
+                rendered = msr.screen_plain_text(msr.render_screen(ui, 100, 30))
+                self.assertIn("MSR Audio Collector", rendered)
+                self.assertIn("仅按 u 手动更新" if library is not None else "按 u 手动拉取官网目录", rendered)
+                for removed in ("塞壬唱片音频采集", "塞壬唱片音频收集", "仅下载 WAV 原档", "仅下载WAV原档"):
+                    self.assertNotIn(removed, rendered)
+                narrow = msr.screen_plain_text(msr.render_screen(ui, 72, 20))
+                # 最后四行依次为：状态、帮助行 1、帮助行 2、底部留白。72 列时两行帮助必须完整可见。
+                help_rows = narrow.splitlines()[-3:-1]
+                self.assertIn("? 帮助", help_rows[0])
+                self.assertIn("i 信息", help_rows[1])
+                self.assertNotIn("…", "".join(help_rows))
+
+    def test_info_overlay_shows_ascii_version_author_disclaimer_and_close_keys(self):
+        ui = self.ui
+        send_key(ui, "i")
+        self.assertEqual(ui.mode, "info")
+        for width, height in ((72, 20), (100, 30)):
+            with self.subTest(size=(width, height)):
+                rows = msr.render_screen(ui, width, height)
+                self.assertEqual(len(rows), height)
+                self.assertEqual([msr.display_width("".join(t for _, t in row)) for row in rows], [width] * height)
+                text = msr.screen_plain_text(rows)
+                for art_line in msr.INFO_ART:
+                    self.assertIn(art_line, text)
+                self.assertIn(msr.INFO_TAGLINE, text)
+                self.assertIn("作者：Karinnn", text)
+                self.assertIn("本工具是非官方粉丝作品", text)
+                self.assertIn("与 HyperGryph、上海鹰角网络科技有限公司无关。", text)
+                self.assertIn("音乐版权归上海鹰角网络科技有限公司和艺术家们所有。", text)
+                self.assertIn("按 Esc / Enter / i 返回", text)
+                self.assertIn("关于 · MSR Audio Collector", text)
+                version = f"v{msr.APP_VERSION}"
+                self.assertIn(version, text)
+                version_styles = [style for row in rows for style, piece in row if piece == version]
+                self.assertEqual(version_styles, ["modal.dim"])
+
+        # 信息页不响应列表导航；Esc / Enter / i / q 均可关闭，不会意外退出应用。
+        cursor_before = ui.album_cursor
+        send_key(ui, "j")
+        self.assertEqual(ui.mode, "info")
+        self.assertEqual(ui.album_cursor, cursor_before)
+        send_key(ui, "escape", "\x1b")
+        self.assertEqual(ui.mode, "browse")
+        for opener, closer, data in (
+            ("i", "escape", "\x1b"),
+            ("I", "c-m", "\r"),
+            ("i", "c-j", "\n"),
+            ("i", "enter", ""),
+            ("I", "i", "i"),
+            ("i", "q", "q"),
+        ):
+            with self.subTest(opener=opener, closer=closer):
+                self.assertIsNone(send_key(ui, opener))
+                self.assertEqual(ui.mode, "info")
+                self.assertIsNone(send_key(ui, closer, data))
+                self.assertEqual(ui.mode, "browse")
+
     # ---- selection / navigation ----
 
     def test_selection_tracks_albums_and_all_scopes(self):
@@ -1076,9 +1139,11 @@ class UITests(unittest.TestCase):
         ui.focus = "tracks"
         assert_shape("browse-tracks")
 
-        for kind in ("help", "confirm", "input"):
+        for kind in ("help", "info", "confirm", "input"):
             if kind == "help":
                 send_key(ui, "?")
+            elif kind == "info":
+                send_key(ui, "i")
             elif kind == "confirm":
                 ui.focus = "albums"
                 ui._open_confirm()
@@ -1171,6 +1236,16 @@ class UITests(unittest.TestCase):
                 self.assertEqual(ui.theme, "red")
                 self.assertEqual(app.style.get_attrs_for_style_str("class:cursor").bgcolor, "f43f5e")
                 self.assertEqual(app.style.get_attrs_for_style_str("class:banner").bgcolor, "f43f5e")
+                inp.send_text("i")
+                deadline = time.monotonic() + 2.0
+                while ui.mode != "info" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(ui.mode, "info")
+                inp.send_text("i")
+                deadline = time.monotonic() + 2.0
+                while ui.mode != "browse" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(ui.mode, "browse")
                 inp.send_text("j q")
                 thread.join(timeout=6)
             finally:
