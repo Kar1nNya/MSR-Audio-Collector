@@ -1,13 +1,11 @@
 # MSR Audio Collector
 
-从[塞壬唱片 Monster Siren 官网](https://monster-siren.hypergryph.com/)拉取专辑 / 歌曲目录，在终端里勾选专辑或单曲，并把 **WAV 原档**下载到本地。
-
-> 当前版本 v0.1.0 **仅实现元数据索引、TUI 选择、WAV 下载、自动命名与断点续传**。格式转换、标签编辑尚未实现；现阶段不调用 FFmpeg 或 FLAC，也不需要配置它们的路径。
+从[塞壬唱片 Monster Siren 官网](https://monster-siren.hypergryph.com/)拉取专辑 / 歌曲目录，在终端TUI里勾选专辑或单曲，并把 **WAV 原档**下载到本地。
 
 ## 环境
 
 - Windows + Python 3.14（开发环境：Python 3.14.3）；Linux / macOS 的理论兼容性未做实测。
-- 第三方依赖只有 `requests`、`prompt-toolkit`、`wcwidth`，TUI 需要在交互式终端中运行。
+- 依赖 `requests`、`prompt-toolkit`、`wcwidth`
 
 ```powershell
 git clone https://github.com/Kar1nNya/MSR-Audio-Collector.git
@@ -17,28 +15,22 @@ python -m pip install -r requirements.txt
 
 ## 快速开始
 
-仓库内已经带有一份真实生成的元数据索引 `data/index.json`（2026-12-15 的数据：306 张专辑 / 944 首歌曲）。官网接口可能变化，随时可以手动更新。
+仓库内已经带有一份真实生成的元数据索引 `data/index.json`（2026-12-15 的数据：306 张专辑 / 944 首歌曲），后续可以手动更新
 
 ```powershell
 cd MSR-Audio-Collector
 
-# 1) 启动 TUI（首次没有索引时可先在界面里按 u，或先运行下一行）
-python msr.py
+# 1) 从[Release](https://github.com/Kar1nNya/MSR-Audio-Collector/releases)下载最新发行版
 
-# 2) 只通过命令行手动刷新元数据索引
-python msr.py update
+# 2) 启动 TUI（首次没有索引时可先在界面里按 u，或先运行下一行）
 
 # 3) 在本地索引中搜索（不联网）
-python msr.py list -s 午夜 --songs
 
 # 4) 指定本次的下载目录 / 并发数
-python msr.py --out "D:\Music\MSR" --jobs 3
 ```
 
 - 元数据索引：`data/index.json`；下载目录设置：`data/settings.json`；默认下载目录：`downloads\`。
-- 索引只在执行 `python msr.py update` 或在 TUI 按 `u` 时更新，启动、选择、下载都不会自动刷新索引。
-- `--out` 只对本次启动生效；在 TUI 中按 `d` 修改的目录会被记住。
-- 退出码：成功 0；操作或索引错误 1；非交互终端启动 TUI 为 2。
+- 索引只在 TUI 按 `u` 时更新，启动、选择、下载都不会自动刷新索引。
 
 ## TUI 操作
 
