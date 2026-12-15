@@ -1,0 +1,36 @@
+# Agent_Pending — 对 Agent.md 的补充与修订
+
+按 Agent.md 的要求，把实现期间发现、推翻或补全原规划的内容记录在这里；未修改 Agent.md 原文。
+
+## 对原规划的关键修正
+
+1. **专辑详情接口路径不是 `/api/album/<cid>/data`**。实测该地址及 `/api/album/<cid>` 返回 404；实际可用的是 `GET /api/album/<cid>/detail`，返回 `data.songs`（按官方曲目顺序）。`GET /api/song/<cid>` 仍如原文所述，但 `/api/album/<cid>/data` 的示例不可作为实现依据。
+2. **不需要也不应该枚举 cid**。全量目录可从 `GET /api/albums`（306 张专辑的 cid/name/artistes/coverUrl）和 `GET /api/songs`（944 首歌的 cid/name/albumCid/artists）取得，再按 albumCid 请求专辑详情。2026-12-15 实测：专辑 cid 全是 4 位纯数字字符串，歌曲 cid 全是 6 位纯数字字符串，**存在前导零**（如歌曲 `048754`、专辑 `0227`），必须始终作为字符串保存/比较，不能 `int()` 往返，也不能根据数字范围猜测或遍历 cid；应以官网返回为准。
+3. **`sourceUrl` 带轮换签名，不能写入索引长期缓存**。签名参数会变化；每次下载尝试都重新请求 `/api/song/<调选歌曲 cid>` 获取最新 `sourceUrl`。索引只缓存专辑/曲目静态元数据（名称、艺人、简介、belong、封面 URL）。
+4. **`/api/songs` 顺序不是专辑官方曲序**。官方顺序取自 `/api/album/<cid>/detail` 的 `songs`；文件名两位数前缀和单集内顺序以详情为准。详情失败时回退到 `/api/songs` 的相对顺序并发出警告；专辑详情里没有的歌曲按 `/api/songs` 的 albumCid 归入对应专辑，`albumCid` 找不到专辑的孤儿歌曲归入合成的“未归类专辑”（cid 使用原 `albumCid`，缺失时用 `unassigned-<歌曲cid>`）。同专辑同名曲必须保留序号区分（如专辑 4508 的两首“意难平”）。
+5. **艺人字段不统一**：`/api/albums` 用 `artistes`，`/api/songs` 曲目用 `artists`，专辑详情内曲目用 `artistes`，`/api/song/<cid>` 用 `artists`；专辑详情没有直接的专辑艺人字段。实现以 `/api/albums` 的 `artistes` 为专辑艺人并回退到详情的 `artistes`/`artists`，曲目艺人以详情的 `artistes`/`artists` 优先、缺失时回退 `/api/songs` 的 `artists`，统一规范化成 `Song.artists` / `Album.artists`，并去重空值。专辑名称可能带首尾空格（`/api/albums` 与详情可能有差异），索引内 `strip()`；显示和目录命名用规范化后的名称。
+6. **TUI 没有使用 Textual/Rich**。环境没有这些包，因此用已有依赖 `prompt-toolkit` + 自绘 `FormattedTextControl` 布局（`wcwidth` 计算中文宽度），`requirements.txt` 声明 `requests`、`prompt-toolkit`、`wcwidth`。这是对原“TUI 选择/保存目录”需求的实现选型补充，不改变需求。
+7. **索引适合单个 JSON 快照**（`data/index.json`，schema_version 1；`data/settings.json` 保存下载目录）。写入先写同目录临时文件、fsync 后 `os.replace` 原子替换，不提供跨进程文件锁。原“简单数据库/索引”无需 SQLite；`update` 只由用户显式运行命令或在 TUI 按 `u` 触发，没有自动更新定时器、没有启动时联网更新。设置目录 `download_dir` 校验/规范化后持久化，`--out` 为本次覆盖。
+8. **本阶段只拉 WAV 原档**，未调用 FFmpeg 9.0.1 或 FLAC 1.5.0；已确认安装路径但不在脚本里硬编码。README 原文提到的“转换格式和简单的元数据编辑”现明确标注为后续未实现功能，避免误导。自动重命名、专辑批量下载、手动目录/筛选/断点续传/取消均已实现。
+
+## 实测数据与接口细节（2026-12-15，Asia/Shanghai）
+
+- 官网：`https://monster-siren.hypergryph.com/`；API 前缀 `/api`。自定义 User-Agent 可用；JSON 统一 `{"code":0,"msg":"","data":...}`；`/api/songs` 的列表在 `data.list`，`/api/albums` 在 `data`（数组），详情在 `data`。
+- 全量：306 专辑、944 首歌，专辑详情全部成功、无重复 cid；`belong` 均为 `arknights`。`data/index.json` 的 updated_at 为 `2026-12-15T20:22:02+08:00` 的快照。`/api/albums` 是新品在前，脚本保留此服务顺序，不做额外排序。
+- 实例：专辑 `午夜钟敲十三下` cid `7754`；歌曲 `697679` 与 `232214`（后者为 `午夜钟敲十三下 (Instrumental)`），`/api/song/7754` 是无效请求（把专辑 cid 当歌曲 cid）。
+- 实例：专辑 `大地之盐` cid `0227`，两首同名歌曲 `697672`（大地之盐，58,547,290 字节）与 `514590`（大地之盐 (Instrumental)，同大小）；脚本命名为 `01 - 大地之盐.wav` / `02 - 大地之盐 (Instrumental).wav`。
+- 真实冒烟下载了 `697672`：完成耗时约 4.1 秒、58,547,290 字节，`ffprobe` 确认 `format_name=wav`、`duration=201.951208`、`bit_rate=2319264`；下载后临时文件已清理。全量索引构建约 2.2 秒，默认开 4 线程更新。
+- `/api/song/<cid>.data.sourceUrl` 指向 `res01.hycdn.cn/... .wav`，带轮换签名，支持 `Range`（示例 `232214` 大小 70,109,746 字节）。
+
+## 实现/测试补充
+
+- 核心脚本仅一个文件 `msr.py`；下载状态机在 `download_one` / `DownloadManager`，校验 Content-Range 起始、200 回退全量、416 丢弃可疑 part 重试、429/5xx 等可重试状态带退避并刷新签名；完整字节数 + RIFF/WAVE 头通过后才替换成最终 `.wav`。已有有效 WAV 跳过；已有无效 WAV 不覆盖。取消/失败保留 `.part`，下次同路径自动续传。
+- 保存路径默认 `downloads\<清洗后的专辑名>\<序号> - <清洗后的歌名>.wav`；同名专辑目录冲突时加 ` [cid]`；清洗 Windows 非法字符、控制字符、首尾点/空格、Windows 保留名、长度限制；所有 cid 仍按字符串。
+- TUI：启动不联网；`u` 手动更新（失败保留旧索引，取消保留旧索引）；`d` 改并记住目录；`/` 筛选；空格按焦点选整张专辑或单曲；`a/c/Enter` 等见 README；`Ctrl+C` 在下载中仅请求取消、空闲退出；失败原因保留在结果页。
+- 测试 `tests/test_msr.py` 共 33 项全通过（`python -X utf8 -m unittest discover -s tests -v`）：本地 HTTP 模拟服务器，覆盖 fresh/skip/resume/416/503 刷新签名/HTML 假响应/截断续传/取消/并发管理/索引回退/真实 prompt_toolkit 无头按键与渲染尺寸。注意 requests `iter_content(262144)` 在服务端提前断流时可能整块抛 IncompleteRead；已收到的完整块会保留，测试用小 chunk_size 验证；若一块也没完整收到则 part 为 0 字节，下次从头下载，属于可接受的续传边界。
+
+## 建议后续维护
+
+- 官网 Next.js 前端接口可能变更；先以浏览器 Network 或前端 chunk 校验路径，再更新 `MsrClient` / `build_index` / README 和测试。
+- 若后续加入格式转换，再新增可配置 FFmpeg/FLAC 路径与验证步骤；当前不要为未使用工具增加依赖或失败路径。
+- 若数据量继续变大，可再评估 SQLite；当前 306/944 的 JSON 索引足够轻量，原子写与读取校验已经覆盖。

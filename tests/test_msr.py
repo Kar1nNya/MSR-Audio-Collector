@@ -1,0 +1,1067 @@
+"""MSR Audio Collector 的离线测试：不访问真实官网，音频下载走本机回环 HTTP 服务。"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import msr  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+def make_wav(size: int, seed: int = 1) -> bytes:
+    """生成 >= 44 字节、带合法 RIFF/WAVE 头的确定性测试负载。"""
+    size = max(64, size)
+    audio = bytes(((i * 31 + seed * 17) % 251) for i in range(size - 44))
+    return b"RIFF" + (size - 8).to_bytes(4, "little") + b"WAVE" + (b"\x00" * 28) + b"data" + audio
+
+
+def make_ui_library() -> msr.Library:
+    return msr.Library(
+        updated_at="2026-12-15T20:00:00+08:00",
+        albums=[
+            msr.Album(
+                cid="0001",
+                name="Album One",
+                artists=["Artist A"],
+                intro="first",
+                belong="arknights",
+                songs=[
+                    msr.Song(cid="100001", name="First Song", artists=["Artist A"]),
+                    msr.Song(cid="100002", name="Second Song", artists=["Artist A"]),
+                ],
+            ),
+            msr.Album(
+                cid="0002",
+                name="Album Two",
+                artists=["Artist B"],
+                songs=[
+                    msr.Song(cid="200001", name="Night of Stars", artists=["Artist B"]),
+                    msr.Song(cid="200002", name="Morning", artists=["Artist B"]),
+                ],
+            ),
+        ],
+    )
+
+
+class FakeIndexClient:
+    """模拟官网的 /api/albums、/api/songs、/api/album/<cid>/detail。"""
+
+    def __init__(self, fail: set[str] | None = None) -> None:
+        self.fail = fail or set()
+        self.detail_calls: list[str] = []
+        self._lock = threading.Lock()
+        self.albums = [
+            {"cid": "0001", "name": " A ", "coverUrl": "cover-a", "artistes": ["Album Artist A"]},
+            {"cid": "0002", "name": "B", "coverUrl": "cover-b", "artistes": ["Album Artist B"]},
+            {"cid": "0003", "name": "Detail-less", "artistes": []},
+        ]
+        self.songs = {"list": [
+            {"cid": "000002", "name": "S2", "albumCid": "0001", "artists": ["Raw Artist 2"]},
+            {"cid": "000001", "name": "S1", "albumCid": "0001", "artists": ["Raw Artist 1"]},
+            {"cid": "000003", "name": "S3", "albumCid": "0002", "artists": ["Raw Artist 3"]},
+            {"cid": "000004", "name": "Orphan Song", "albumCid": "9999", "artists": ["Raw Artist 4"]},
+            {"cid": "", "name": "bad"},
+        ]}
+        self.details = {
+            "0001": {
+                "cid": "0001", "name": " A ", "intro": "intro A", "belong": "arknights",
+                "coverUrl": "detail-cover-a",
+                "songs": [
+                    {"cid": "000002", "name": "S2", "artistes": []},
+                    {"cid": "000001", "name": "S1", "artistes": ["Detail Artist 1"]},
+                ],
+            },
+            "0002": {"cid": "0002", "name": "B", "intro": "", "belong": "arknights", "songs": []},
+            "0003": {"cid": "0003", "name": "Detail-less", "intro": "", "belong": "arknights", "songs": []},
+        }
+
+    def fetch_albums(self):
+        return copy.deepcopy(self.albums)
+
+    def fetch_songs(self):
+        return copy.deepcopy(self.songs["list"])
+
+    def fetch_album_detail(self, cid: str):
+        with self._lock:
+            self.detail_calls.append(cid)
+        if cid in self.fail:
+            raise msr.MsrApiError(f"detail {cid} exploded")
+        return copy.deepcopy(self.details.get(cid, {"songs": []}))
+
+
+class AudioState:
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+        self.lock = threading.Lock()
+        self.requests: list[tuple[str, str | None]] = []
+        self.ignore_range = False
+        self.delay = 0.0
+        self.chunk_size = 8192
+        self.fail_first = 0
+        self.always_html = False
+        self.truncate_first_to: int | None = None
+        self.failure_status = 503
+
+
+class AudioHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, fmt, *args):  # 静默测试输出
+        return
+
+    def _send(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def do_GET(self):  # noqa: N802
+        state: AudioState = self.server.state
+        range_header = self.headers.get("Range")
+        with state.lock:
+            state.requests.append((self.path, range_header))
+            fail_first = state.fail_first > 0
+            if fail_first:
+                state.fail_first -= 1
+            always_html = state.always_html
+            ignore_range = state.ignore_range
+            truncate = state.truncate_first_to
+            if truncate is not None:
+                state.truncate_first_to = None
+            delay = state.delay
+            chunk_size = state.chunk_size
+        if fail_first:
+            self._send(state.failure_status, b"temporarily unavailable")
+            return
+        if always_html:
+            self._send(200, b"<html><body>signature expired</body></html>")
+            return
+        payload = state.payload
+        total = len(payload)
+        start = 0
+        if range_header and not ignore_range:
+            match = re.match(r"bytes=(\d+)-", range_header)
+            if match:
+                start = int(match.group(1))
+        if start >= total:
+            self._send(416, b"", {"Content-Range": f"bytes */{total}"})
+            return
+        if start > 0 and not ignore_range:
+            body = payload[start:]
+            self.send_response(206)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{total - 1}/{total}")
+            self.send_header("Content-Length", str(len(body)))
+        else:
+            body = payload
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            limit = truncate if truncate is not None else len(body)
+            for offset in range(0, min(limit, len(body)), chunk_size):
+                self.wfile.write(body[offset:offset + chunk_size])
+                self.wfile.flush()
+                if delay:
+                    time.sleep(delay)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+
+class AudioServer:
+    def __init__(self, payload: bytes) -> None:
+        self.state = AudioState(payload)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), AudioHandler)
+        self.httpd.state = self.state
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+
+    @property
+    def base_url(self) -> str:
+        host, port = self.httpd.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> "AudioServer":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+
+class FakeAudioClient(msr.MsrClient):
+    """fetch_song 不发网络；sourceUrl 指向本地回环 HTTP 服务。"""
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__(base_url="http://127.0.0.1:1/api", timeout=(2.0, 5.0), retries=0)
+        self.audio_base = base_url
+        self.fetch_calls: list[str] = []
+
+    def fetch_song(self, song_cid: str):
+        self.fetch_calls.append(song_cid)
+        return {"cid": song_cid, "name": "fake", "sourceUrl": f"{self.audio_base}/audio/{song_cid}.wav?sig=random"}
+
+
+def make_task(dest: Path, cid: str = "100001") -> msr.DownloadTask:
+    return msr.DownloadTask(
+        cid=cid, song_name="歌", album_cid="0001", album_name="专辑",
+        track_number=1, rel_path=Path("专辑") / "01 - 歌.wav", dest=dest,
+    )
+
+
+def send_key(ui: msr.CollectorUI, kind: str, data: str = "") -> str | None:
+    return ui.on_key(kind, data if data else (kind if len(kind) == 1 else ""))
+
+
+def type_text(ui: msr.CollectorUI, text: str) -> None:
+    for ch in text:
+        send_key(ui, ch, ch)
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
+
+
+class HelperTests(unittest.TestCase):
+    def test_sanitize_component_windows_rules(self):
+        self.assertEqual(msr.sanitize_component("a<b>c:d\"e/f\\g|h?i*j"), "a_b_c_d_e_f_g_h_i_j")
+        self.assertEqual(msr.sanitize_component("  name.  "), "name")
+        self.assertEqual(msr.sanitize_component("CON"), "_CON")
+        self.assertEqual(msr.sanitize_component("com1.txt"), "_com1.txt")
+        self.assertEqual(msr.sanitize_component("   ", fallback="fallback"), "fallback")
+        self.assertEqual(msr.sanitize_component("a\x00b\nc"), "a_b_c")
+        self.assertEqual(len(msr.sanitize_component("长" * 500, max_len=20)), 20)
+        self.assertEqual(msr.sanitize_component("...", fallback="fallback"), "fallback")
+
+    def test_plan_downloads_order_numbering_and_collisions(self):
+        lib = msr.Library(updated_at="x", albums=[
+            msr.Album(cid="0001", name="Same", songs=[
+                msr.Song(cid="s1", name="同名"), msr.Song(cid="s2", name="同名"),
+                msr.Song(cid="s3", name="CON"), msr.Song(cid="s4", name="x:y?"),
+            ]),
+            msr.Album(cid="0002", name="Same", songs=[msr.Song(cid="s5", name="other")]),
+            msr.Album(cid="0003", name="Other", songs=[msr.Song(cid="s6", name="song")]),
+        ])
+        tasks = msr.plan_downloads(lib, {"s4", "s2", "s6", "missing"}, Path("downloads"))
+        self.assertEqual([t.cid for t in tasks], ["s2", "s4", "s6"])
+        self.assertEqual(tasks[0].rel_path, Path("Same [0001]") / "02 - 同名.wav")
+        self.assertEqual(tasks[1].rel_path, Path("Same [0001]") / "04 - x_y_.wav")
+        self.assertEqual(tasks[2].rel_path, Path("Other") / "01 - song.wav")
+        # 同名曲目靠官方曲序号区分；没有重复的专辑不加 cid 后缀
+        self.assertNotEqual(
+            msr.plan_downloads(lib, {"s1"}, Path("d"))[0].rel_path,
+            msr.plan_downloads(lib, {"s2"}, Path("d"))[0].rel_path,
+        )
+        self.assertEqual(tasks[0].dest, Path("downloads") / tasks[0].rel_path)
+        self.assertEqual(msr.plan_downloads(lib, set(), Path("d")), [])
+
+    def test_index_roundtrip_and_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "data" / "index.json"
+            self.assertIsNone(msr.load_index(path))
+            lib = make_ui_library()
+            msr.save_index(path, lib)
+            loaded = msr.load_index(path)
+            self.assertEqual(loaded.to_dict(), lib.to_dict())
+            self.assertEqual(loaded.song_count, 4)
+            # 不存在遗留临时文件
+            self.assertEqual([p.name for p in path.parent.iterdir()], ["index.json"])
+            bad = Path(td) / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(msr.IndexLoadError):
+                msr.load_index(bad)
+            bad.write_text(json.dumps({"schema": 999, "albums": []}), encoding="utf-8")
+            with self.assertRaises(msr.IndexLoadError):
+                msr.load_index(bad)
+            bad.write_text(json.dumps({"schema": 1, "albums": [{"cid": "1"}]}), encoding="utf-8")
+            with self.assertRaises(msr.IndexLoadError):
+                msr.load_index(bad)
+
+    def test_display_width_and_truncation(self):
+        self.assertEqual(msr.display_width("中文ab"), 6)
+        self.assertLessEqual(msr.display_width(msr.fit_prefix("中文abc", 5)), 5)
+        self.assertTrue(msr.fit_prefix("中文abc", 5).endswith("…"))
+        self.assertLessEqual(msr.display_width(msr.middle_ellipsis("C:/very/long/path/file.wav", 12)), 12)
+        self.assertIn("…", msr.middle_ellipsis("C:/very/long/path/file.wav", 12))
+        self.assertEqual(msr.fit_suffix("abcdef", 3), "def")
+        self.assertEqual(msr.pad_display("中文", 6), "中文  ")
+        self.assertEqual(msr.format_bytes(0), "0 B")
+        self.assertEqual(msr.format_bytes(1024 * 1024), "1.0 MB")
+
+    def test_is_valid_wav_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "a.wav"
+            p.write_bytes(make_wav(64))
+            self.assertTrue(msr.is_valid_wav_file(p))
+            p.write_bytes(b"<html>not a wav</html>")
+            self.assertFalse(msr.is_valid_wav_file(p))
+            p.write_bytes(b"RIFF\x00\x00\x00\x00AVI ")
+            self.assertFalse(msr.is_valid_wav_file(p))
+            self.assertFalse(msr.is_valid_wav_file(Path(td) / "missing.wav"))
+
+
+# ---------------------------------------------------------------------------
+# Index building
+# ---------------------------------------------------------------------------
+
+
+class BuildIndexTests(unittest.TestCase):
+    def test_build_index_normalizes_order_artists_and_fallback(self):
+        client = FakeIndexClient(fail={"0002"})
+        progress: list[tuple[int, int]] = []
+        library, warnings = msr.build_index(
+            client, max_workers=3, progress=lambda done, total: progress.append((done, total))
+        )
+        self.assertEqual([a.cid for a in library.albums], ["0001", "0002", "0003", "9999"])
+        first, second, third, pseudo = library.albums
+        # 专辑顺序保持 /api/albums；曲目顺序保持 /album/<cid>/detail 的官方顺序
+        self.assertEqual([s.cid for s in first.songs], ["000002", "000001"])
+        self.assertEqual(first.name, "A")  # 去除首尾空白
+        self.assertEqual(first.cover_url, "detail-cover-a")
+        self.assertEqual(first.intro, "intro A")
+        self.assertEqual(first.belong, "arknights")
+        self.assertEqual(first.artists, ["Album Artist A"])
+        # 详情的 artistes 优先；为空时回退 /api/songs 的 artists
+        self.assertEqual(first.songs[0].artists, ["Raw Artist 2"])
+        self.assertEqual(first.songs[1].artists, ["Detail Artist 1"])
+        # 详情失败：告警、回退到 /api/songs 把歌曲补进同一张专辑
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("0002", warnings[0])
+        self.assertEqual([s.cid for s in second.songs], ["000003"])
+        self.assertEqual(second.songs[0].artists, ["Raw Artist 3"])
+        self.assertEqual(second.artists, ["Album Artist B"])
+        # 无归属歌曲归入“未归类专辑”伪专辑
+        self.assertEqual(pseudo.cid, "9999")
+        self.assertEqual([s.cid for s in pseudo.songs], ["000004"])
+        self.assertIn("未归类", pseudo.name)
+        self.assertEqual(library.song_count, 4)
+        self.assertEqual(len({s.cid for _, s in library.iter_songs()}), 4)
+        # 非法条目被忽略；进度回调最后一个为 (total, total)
+        self.assertEqual(progress[0], (0, 3))
+        self.assertEqual(progress[-1], (3, 3))
+        self.assertEqual(sorted(client.detail_calls), ["0001", "0002", "0003"])
+
+    def test_build_index_without_failure_has_no_warnings(self):
+        lib, warnings = msr.build_index(FakeIndexClient(), max_workers=2)
+        self.assertEqual(warnings, [])
+        self.assertEqual(lib.song_count, 4)
+        # 详情失败的专辑若没有对应歌曲，则保留空专辑而不是伪造曲目
+        self.assertEqual(lib.albums[2].songs, [])
+
+    def test_build_index_respects_cancellation(self):
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(msr.UpdateCancelled):
+            msr.build_index(FakeIndexClient(), cancel=cancel)
+
+    def test_real_snapshot_invariants_if_index_exists(self):
+        """本地已生成的索引做基本一致性检查（没有生成过则跳过）。"""
+        path = ROOT / "data" / "index.json"
+        if not path.exists():
+            self.skipTest("尚未执行 python msr.py update 生成 data/index.json")
+        lib = msr.load_index(path)
+        self.assertGreater(len(lib.albums), 0)
+        self.assertEqual(len({a.cid for a in lib.albums}), len(lib.albums))
+        song_cids = [s.cid for _, s in lib.iter_songs()]
+        self.assertEqual(len(song_cids), len(set(song_cids)))
+        # 2026-12 抓取时观察到的格式：专辑 cid 为 4 位数字，歌曲 cid 为 6 位数字字符串（含前导零）。
+        self.assertTrue(all(a.cid.isdigit() and len(a.cid) == 4 for a in lib.albums))
+        self.assertTrue(all(s.cid.isdigit() and len(s.cid) == 6 for _, s in lib.iter_songs()))
+        self.assertTrue(any(s.cid.startswith("0") for _, s in lib.iter_songs()))
+
+
+# ---------------------------------------------------------------------------
+# Downloading
+# ---------------------------------------------------------------------------
+
+
+class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.payload = make_wav(220_000, seed=3)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_fresh_download_then_skip(self):
+        with AudioServer(self.payload) as server:
+            client = FakeAudioClient(server.base_url)
+            task = make_task(self.tmp / "专辑" / "01 - 歌.wav")
+            msr.download_one(task, client)
+            self.assertEqual(task.status, "done", task.error)
+            self.assertEqual(task.done_bytes, len(self.payload))
+            self.assertEqual(task.total_bytes, len(self.payload))
+            self.assertEqual(task.dest.read_bytes(), self.payload)
+            self.assertFalse(task.dest.with_name(task.dest.name + ".part").exists())
+            self.assertEqual(len(client.fetch_calls), 1)
+            self.assertEqual(len(server.state.requests), 1)
+            self.assertIsNone(server.state.requests[0][1])
+            # 第二次：已存在且是合法 WAV -> 跳过，不再请求元数据或音频
+            task2 = make_task(task.dest)
+            msr.download_one(task2, client)
+            self.assertEqual(task2.status, "skipped")
+            self.assertEqual(task2.done_bytes, len(self.payload))
+            self.assertEqual(len(client.fetch_calls), 1)
+            self.assertEqual(len(server.state.requests), 1)
+
+    def test_existing_invalid_final_file_is_not_overwritten(self):
+        with AudioServer(self.payload) as server:
+            client = FakeAudioClient(server.base_url)
+            dest = self.tmp / "01 - 歌.wav"
+            dest.write_bytes(b"precious")
+            task = make_task(dest)
+            msr.download_one(task, client)
+            self.assertEqual(task.status, "failed")
+            self.assertIn("WAV", task.error)
+            self.assertEqual(dest.read_bytes(), b"precious")
+            self.assertEqual(client.fetch_calls, [])
+
+    def test_resume_existing_part_with_range(self):
+        with AudioServer(self.payload) as server:
+            client = FakeAudioClient(server.base_url)
+            dest = self.tmp / "a.wav"
+            part = dest.with_name(dest.name + ".part")
+            part.write_bytes(self.payload[:60_000])
+            task = make_task(dest)
+            msr.download_one(task, client)
+            self.assertEqual(task.status, "done", task.error)
+            self.assertEqual(dest.read_bytes(), self.payload)
+            self.assertFalse(part.exists())
+            self.assertEqual(server.state.requests, [("/audio/100001.wav?sig=random", "bytes=60000-")])
+            self.assertEqual(len(client.fetch_calls), 1)
+
+    def test_server_ignoring_range_restarts_from_zero(self):
+        with AudioServer(self.payload) as server:
+            server.state.ignore_range = True
+            client = FakeAudioClient(server.base_url)
+            dest = self.tmp / "a.wav"
+            part = dest.with_name(dest.name + ".part")
+            part.write_bytes(b"stale partial bytes")
+            task = make_task(dest)
+            msr.download_one(task, client)
+            self.assertEqual(task.status, "done", task.error)
+            self.assertEqual(dest.read_bytes(), self.payload)
+            self.assertFalse(part.exists())
+            self.assertEqual(server.state.requests[0][1], f"bytes={len(b'stale partial bytes')}-")
+
+    def test_416_discards_bad_part_and_retries(self):
+        with AudioServer(self.payload) as server:
+            client = FakeAudioClient(server.base_url)
+            dest = self.tmp / "a.wav"
+            part = dest.with_name(dest.name + ".part")
+            part.write_bytes(self.payload + b"extra")
+            task = make_task(dest)
+            msr.download_one(task, client, retry_backoff=0)
+            self.assertEqual(task.status, "done", task.error)
+            self.assertEqual(dest.read_bytes(), self.payload)
+            self.assertFalse(part.exists())
+            self.assertEqual(len(client.fetch_calls), 2)
+            self.assertEqual(len(server.state.requests), 2)
+            self.assertTrue(server.state.requests[0][1].startswith("bytes="))
+            self.assertIsNone(server.state.requests[1][1])
+
+    def test_transient_503_refreshes_signed_url_then_succeeds(self):
+        with AudioServer(self.payload) as server:
+            server.state.fail_first = 1
+            client = FakeAudioClient(server.base_url)
+            dest = self.tmp / "a.wav"
+            task = make_task(dest)
+            msr.download_one(task, client, retry_backoff=0)
+            self.assertEqual(task.status, "done", task.error)
+            self.assertEqual(len(client.fetch_calls), 2)  # 每次重试都实时解析 sourceUrl
+            self.assertEqual(dest.read_bytes(), self.payload)
+
+    def test_html_instead_of_audio_fails_and_cleans_part(self):
+        with AudioServer(self.payload) as server:
+            server.state.always_html = True
+            client = FakeAudioClient(server.base_url)
+            dest = self.tmp / "a.wav"
+            task = make_task(dest)
+            msr.download_one(task, client, retry_backoff=0, max_attempts=2)
+            self.assertEqual(task.status, "failed")
+            self.assertIn("WAV", task.error)
+            self.assertFalse(dest.exists())
+            self.assertFalse(dest.with_name(dest.name + ".part").exists())
+            self.assertEqual(len(client.fetch_calls), 2)
+
+    def test_incomplete_transfer_keeps_part_then_resumes(self):
+        with AudioServer(make_wav(600_000, seed=7)) as server:
+            payload = server.state.payload
+            server.state.truncate_first_to = 40_000
+            client = FakeAudioClient(server.base_url)
+            dest = self.tmp / "a.wav"
+            part = dest.with_name(dest.name + ".part")
+            task = make_task(dest)
+            msr.download_one(task, client, retry_backoff=0, max_attempts=1, chunk_size=32_768)
+            self.assertEqual(task.status, "failed")
+            self.assertTrue(task.error)
+            self.assertFalse(dest.exists())
+            self.assertTrue(part.exists())
+            held = part.stat().st_size
+            self.assertEqual(held, 32_768)  # 已完整收到的分块被保留
+            self.assertLess(held, len(payload))
+            # 第二次调用自动从 .part 续传
+            task2 = make_task(dest)
+            msr.download_one(task2, client, retry_backoff=0)
+            self.assertEqual(task2.status, "done", task2.error)
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertFalse(part.exists())
+            self.assertEqual(server.state.requests[-1][1], f"bytes={held}-")
+
+    def test_cancel_keeps_part_and_next_run_resumes(self):
+        with AudioServer(make_wav(600_000)) as server:
+            payload = server.state.payload
+            server.state.delay = 0.04
+            server.state.chunk_size = 8192
+            client = FakeAudioClient(server.base_url)
+            dest = self.tmp / "a.wav"
+            part = dest.with_name(dest.name + ".part")
+            task = make_task(dest)
+            cancel = threading.Event()
+            thread = threading.Thread(
+                target=msr.download_one, args=(task, client),
+                kwargs={"cancel": cancel, "retry_backoff": 0, "max_attempts": 1},
+            )
+            thread.start()
+            deadline = time.monotonic() + 5
+            while task.done_bytes <= 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertGreater(task.done_bytes, 0)
+            cancel.set()
+            thread.join(timeout=8)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(task.status, "cancelled")
+            self.assertFalse(dest.exists())
+            self.assertTrue(part.exists())
+            held = part.stat().st_size
+            self.assertGreater(held, 0)
+            self.assertLess(held, len(payload))
+            # 网络恢复正常速度后，下一次调用从断点续传
+            server.state.delay = 0
+            server.state.chunk_size = 65536
+            task2 = make_task(dest)
+            msr.download_one(task2, client)
+            self.assertEqual(task2.status, "done", task2.error)
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertIn(f"bytes={held}-", [r[1] for r in server.state.requests])
+
+    def test_download_manager_multiple_tasks(self):
+        with AudioServer(self.payload) as server:
+            client = FakeAudioClient(server.base_url)
+            tasks = [make_task(self.tmp / f"d{i}.wav", cid=f"10000{i}") for i in range(3)]
+            manager = msr.DownloadManager(tasks, client, workers=2)
+            try:
+                self.assertTrue(manager.finished_event.wait(10))
+                self.assertTrue(manager.is_finished)
+                self.assertEqual(manager.counts(), {"done": 3})
+                self.assertEqual(manager.done_bytes(), 3 * len(self.payload))
+                self.assertEqual(manager.progress_fraction(), 1.0)
+                self.assertTrue(all(t.dest.read_bytes() == self.payload for t in tasks))
+            finally:
+                manager.close()
+        # 空任务管理器立即可用
+        empty = msr.DownloadManager([], msr.MsrClient())
+        self.assertTrue(empty.is_finished)
+        self.assertEqual(empty.progress_fraction(), 1.0)
+        empty.close()
+
+
+# ---------------------------------------------------------------------------
+# UI state (no prompt_toolkit event loop)
+# ---------------------------------------------------------------------------
+
+
+class UITests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.data_dir = self.tmp / "data"
+        self.index_path = self.data_dir / "index.json"
+        self.settings_path = self.data_dir / "settings.json"
+        self.out_dir = self.tmp / "downloads"
+        self.ui = self.make_ui(make_ui_library())
+
+    def tearDown(self):
+        if self.ui.manager is not None:
+            self.ui.manager.close()
+            self.ui.manager = None
+        self._td.cleanup()
+
+    def make_ui(self, library, client_factory=None):
+        return msr.CollectorUI(
+            library,
+            index_path=self.index_path,
+            settings_path=self.settings_path,
+            download_dir=self.out_dir,
+            jobs=2,
+            client_factory=client_factory or (lambda: msr.MsrClient()),
+            update_workers=2,
+        )
+
+    def wait_for(self, predicate, timeout=8.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.ui.poll()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    # ---- selection / navigation ----
+
+    def test_selection_tracks_albums_and_all_scopes(self):
+        ui = self.ui
+        send_key(ui, " ")
+        self.assertEqual(ui.selected, {"100001", "100002"})
+        self.assertEqual(ui.album_mark(ui.library.albums[0]), "[x]")
+        send_key(ui, " ")
+        self.assertEqual(ui.selected, set())
+        send_key(ui, "down")
+        self.assertEqual(ui.current_album().cid, "0002")
+        send_key(ui, " ")
+        self.assertEqual(ui.selected, {"200001", "200002"})
+        send_key(ui, "up")
+        # 专辑面板按 a 全选所有匹配专辑
+        send_key(ui, "a")
+        self.assertEqual(len(ui.selected), 4)
+        send_key(ui, "a")
+        self.assertEqual(ui.selected, set())
+        # 切到曲目面板
+        send_key(ui, "tab")
+        self.assertEqual(ui.focus, "tracks")
+        send_key(ui, "down")
+        send_key(ui, " ")
+        self.assertEqual(ui.selected, {"100002"})
+        self.assertEqual(ui.album_mark(ui.library.albums[0]), "[~]")
+        send_key(ui, "a")  # 当前专辑全选
+        self.assertEqual(ui.selected, {"100001", "100002"})
+        send_key(ui, "a")  # 当前专辑取消全选
+        self.assertEqual(ui.selected, set())
+        send_key(ui, " ")  # cursor 仍在第二首
+        send_key(ui, "tab")
+        send_key(ui, "c")
+        self.assertEqual(ui.selected, set())
+        self.assertIn("清空", ui.message)
+
+    def test_navigation_clamps_and_page_keys(self):
+        ui = self.ui
+        send_key(ui, "up")
+        self.assertEqual(ui.album_cursor, 0)
+        send_key(ui, "end")
+        self.assertEqual(ui.album_cursor, 1)
+        send_key(ui, "down")
+        self.assertEqual(ui.album_cursor, 1)
+        send_key(ui, "home")
+        self.assertEqual(ui.album_cursor, 0)
+        send_key(ui, "tab")
+        send_key(ui, "pagedown")
+        self.assertGreaterEqual(ui.track_cursor, 1)
+        send_key(ui, "home")
+        self.assertEqual(ui.track_cursor, 0)
+
+    def test_filter_albums_by_name_artist_and_song(self):
+        ui = self.ui
+        send_key(ui, "/")
+        self.assertEqual(ui.mode, "input")
+        self.assertEqual(ui.input_kind, "search")
+        self.assertEqual(ui.input_target, "albums")
+        type_text(ui, "night")
+        send_key(ui, "c-m", "\r")
+        self.assertEqual(ui.mode, "browse")
+        self.assertEqual([a.cid for a in ui.filtered_albums()], ["0002"])
+        self.assertEqual(ui.current_album().cid, "0002")
+        self.assertEqual([s.name for _, s in ui.filtered_tracks()], ["Night of Stars", "Morning"])
+        # 多个关键词 AND；匹配艺人
+        send_key(ui, "/")
+        self.assertEqual(ui.input_text, "night")
+        send_key(ui, "c-u")
+        type_text(ui, "artist b morning")
+        send_key(ui, "c-m", "\r")
+        self.assertEqual([a.cid for a in ui.filtered_albums()], ["0002"])
+        # 曲目面板搜索；原始曲号保留
+        send_key(ui, "tab")
+        send_key(ui, "/")
+        type_text(ui, "night")
+        send_key(ui, "c-m", "\r")
+        tracks = ui.filtered_tracks()
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0][0], 1)
+        self.assertEqual(tracks[0][1].cid, "200001")
+        send_key(ui, "escape", "\x1b")
+        self.assertEqual(ui.track_filter, "")
+        self.assertEqual(ui.album_filter, "artist b morning")
+        send_key(ui, "escape", "\x1b")
+        self.assertEqual(ui.album_filter, "")
+        self.assertEqual(len(ui.filtered_albums()), 2)
+
+    def test_empty_filter_results_are_safe(self):
+        ui = self.ui
+        send_key(ui, "/")
+        type_text(ui, "no-such-album")
+        send_key(ui, "c-m", "\r")
+        self.assertEqual(ui.filtered_albums(), [])
+        self.assertIsNone(ui.current_album())
+        send_key(ui, " ")
+        self.assertEqual(ui.selected, set())
+        rows = msr.render_screen(ui, 80, 24)
+        text = msr.screen_plain_text(rows)
+        self.assertIn("没有匹配的专辑", text)
+        self.assertIn("请在左侧选择一张专辑", text)
+        send_key(ui, "escape", "\x1b")
+        self.assertEqual(len(ui.filtered_albums()), 2)
+        self.assertEqual(ui.album_cursor, 0)
+        # 曲目面板无匹配
+        send_key(ui, "tab")
+        send_key(ui, "/")
+        type_text(ui, "zzzz")
+        send_key(ui, "c-m", "\r")
+        self.assertEqual(ui.filtered_tracks(), [])
+        self.assertIn("没有匹配的曲目", msr.screen_plain_text(msr.render_screen(ui, 80, 24)))
+
+    # ---- input ----
+
+    def test_directory_input_replaces_prefill_persists_settings(self):
+        ui = self.ui
+        msr.render_screen(ui, 80, 24)
+        self.assertEqual(ui.page_rows, 14)
+        send_key(ui, "d")
+        self.assertEqual(ui.mode, "input")
+        self.assertEqual(ui.input_kind, "dir")
+        self.assertEqual(ui.input_text, str(self.out_dir))
+        self.assertTrue(ui.input_prefilled)
+        new_dir = self.tmp / "新目录" / "wav"
+        type_text(ui, str(new_dir))
+        self.assertEqual(ui.input_text, str(new_dir))  # 输入直接替换预填值，而非追加
+        self.assertFalse(ui.input_prefilled)
+        send_key(ui, "c-h", "\x08")
+        self.assertEqual(ui.input_text, str(new_dir)[:-1])
+        type_text(ui, "v")
+        send_key(ui, "c-m", "\r")
+        self.assertEqual(ui.mode, "browse")
+        self.assertEqual(ui.download_dir, new_dir.resolve())
+        self.assertTrue(new_dir.is_dir())
+        self.assertEqual(msr.load_settings(self.settings_path)["download_dir"], str(new_dir.resolve()))
+        self.assertIn("下载目录已设为", ui.message)
+        # 空目录报错、留在输入模态
+        send_key(ui, "d")
+        send_key(ui, "c-u")
+        self.assertEqual(ui.input_text, "")
+        send_key(ui, "c-m", "\r")
+        self.assertEqual(ui.mode, "input")
+        self.assertIn("不能为空", ui.input_error)
+        send_key(ui, "escape", "\x1b")
+        self.assertEqual(ui.mode, "browse")
+        # 文件路径不能作为下载目录
+        file_path = self.tmp / "plain.txt"
+        file_path.write_text("x", encoding="utf-8")
+        send_key(ui, "d")
+        type_text(ui, str(file_path))
+        send_key(ui, "c-m", "\r")
+        self.assertEqual(ui.mode, "input")
+        self.assertIn("是一个文件", ui.input_error)
+        send_key(ui, "escape", "\x1b")
+
+    def test_dir_input_prefilled_backspace_clears(self):
+        ui = self.ui
+        send_key(ui, "d")
+        send_key(ui, "backspace", "\x7f")
+        send_key(ui, "backspace", "\x7f")
+        self.assertEqual(ui.input_text, "")
+        type_text(ui, "x:")
+        self.assertEqual(ui.input_text, "x:")
+        send_key(ui, "escape", "\x1b")
+        self.assertEqual(ui.mode, "browse")
+        self.assertEqual(ui.download_dir, self.out_dir)  # 取消不改
+
+    # ---- confirm / download flow ----
+
+    def test_confirm_requires_selection_and_can_cancel(self):
+        ui = self.ui
+        send_key(ui, "c-m", "\r")
+        self.assertEqual(ui.mode, "browse")
+        self.assertIn("还没有选择歌曲", ui.message)
+        send_key(ui, " ")
+        send_key(ui, "c-m", "\r")
+        self.assertEqual(ui.mode, "confirm")
+        self.assertEqual(len(ui.pending_tasks), 2)
+        self.assertTrue(ui.pending_tasks[0].dest.exists() is False)
+        rows = msr.render_screen(ui, 100, 30)
+        self.assertEqual(len(rows), 30)
+        self.assertIn("确认下载", msr.screen_plain_text(rows))
+        send_key(ui, "escape", "\x1b")
+        self.assertEqual(ui.mode, "browse")
+        self.assertEqual(ui.pending_tasks, [])
+        self.assertEqual(ui.selected, {"100001", "100002"})
+
+    def test_download_flow_success_then_skip(self):
+        with AudioServer(make_wav(120_000, seed=5)) as server:
+            client = FakeAudioClient(server.base_url)
+            ui = self.make_ui(make_ui_library(), client_factory=lambda: client)
+            self.ui = ui
+            send_key(ui, " ")
+            send_key(ui, "c-m", "\r")
+            self.assertEqual(ui.mode, "confirm")
+            send_key(ui, "c-m", "\r")
+            self.assertEqual(ui.mode, "downloading")
+            self.assertIsNotNone(ui.manager)
+            deadline = time.monotonic() + 10
+            while ui.manager is not None and not ui.manager.is_finished and time.monotonic() < deadline:
+                rows = msr.render_screen(ui, 100, 30)
+                self.assertEqual(len(rows), 30)
+                time.sleep(0.01)
+            self.assertIsNotNone(ui.manager)
+            self.assertTrue(ui.manager.is_finished)
+            self.assertEqual(ui.manager.counts(), {"done": 2})
+            rows = msr.render_screen(ui, 80, 24)
+            self.assertEqual(len(rows), 24)
+            text = msr.screen_plain_text(rows)
+            self.assertIn("下载结果", text)
+            self.assertIn("完成 2", text)
+            self.assertIn("已结束", text)
+            self.assertTrue((self.out_dir / "Album One" / "01 - First Song.wav").exists())
+            self.assertTrue((self.out_dir / "Album One" / "02 - Second Song.wav").exists())
+            send_key(ui, "c-m", "\r")
+            self.assertEqual(ui.mode, "browse")
+            self.assertIsNone(ui.manager)
+            self.assertIn("下载结束：完成 2", ui.message)
+            # 再下载一次：两个文件都已存在 -> 全部跳过
+            send_key(ui, "c-m", "\r")  # confirm
+            send_key(ui, "c-m", "\r")  # start
+            self.assertEqual(ui.mode, "downloading")
+            deadline = time.monotonic() + 5
+            while ui.manager is not None and not ui.manager.is_finished and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(ui.manager.counts(), {"skipped": 2})
+            send_key(ui, "escape", "\x1b")
+            self.assertEqual(ui.mode, "browse")
+            self.assertIn("跳过 2", ui.message)
+
+    def test_failed_download_visible_then_return(self):
+        # 音频地址返回 HTML -> 失败；失败项保留在结果列表中
+        with AudioServer(make_wav(100_000)) as server:
+            server.state.always_html = True
+            client = FakeAudioClient(server.base_url)
+            ui = self.make_ui(make_ui_library(), client_factory=lambda: client)
+            self.ui = ui
+            send_key(ui, "tab")
+            send_key(ui, " ")
+            send_key(ui, "c-m", "\r")
+            send_key(ui, "c-m", "\r")
+            self.assertEqual(ui.mode, "downloading")
+            # 缩短重试等待以加快测试
+            original = msr.download_one
+            deadline = time.monotonic() + 15
+            while ui.manager is not None and not ui.manager.is_finished and time.monotonic() < deadline:
+                # 在首次等待前无法改参数：这里用轮询等待真实退避；上限 15 秒
+                msr.render_screen(ui, 80, 24)
+                time.sleep(0.05)
+            self.assertTrue(ui.manager.is_finished)
+            self.assertEqual(ui.manager.counts(), {"failed": 1})
+            text = msr.screen_plain_text(msr.render_screen(ui, 100, 30))
+            self.assertIn("失败", text)
+            send_key(ui, "q")
+            self.assertEqual(ui.mode, "browse")
+            self.assertIn("失败 1", ui.message)
+
+    # ---- metadata update flow ----
+
+    def test_update_index_via_u_key_writes_snapshot_and_keeps_selection(self):
+        lib = make_ui_library()
+        ui = self.make_ui(lib, client_factory=lambda: FakeIndexClient(fail={"0002"}))
+        self.ui = ui
+        ui.selected = {"000001", "gone-cid"}
+        send_key(ui, "u")
+        self.assertEqual(ui.mode, "updating")
+        self.assertTrue(self.wait_for(lambda: ui.mode == "browse"))
+        self.assertIsNotNone(ui.library)
+        self.assertEqual(len(ui.library.albums), 4)
+        self.assertEqual(ui.library.song_count, 4)
+        self.assertIn("索引已更新", ui.message)
+        saved = msr.load_index(self.index_path)
+        self.assertEqual(saved.to_dict(), ui.library.to_dict())
+        # 仍存在的 cid 保留选择，失效的去掉
+        self.assertEqual(ui.selected, {"000001"})
+        self.assertEqual(ui.album_cursor, 0)
+        self.assertIn("1 张专辑详情获取失败", ui.message)
+
+    def test_update_failure_keeps_existing_index(self):
+        class FailingClient(FakeIndexClient):
+            def fetch_albums(self):
+                raise msr.MsrApiError("网络不可用（测试）")
+
+        lib = make_ui_library()
+        msr.save_index(self.index_path, lib)
+        before = self.index_path.read_bytes()
+        ui = self.make_ui(lib, client_factory=lambda: FailingClient())
+        self.ui = ui
+        send_key(ui, "u")
+        self.assertTrue(self.wait_for(lambda: ui.mode == "browse"))
+        self.assertIn("更新失败", ui.message)
+        self.assertIn("网络不可用", ui.message)
+        self.assertEqual(self.index_path.read_bytes(), before)
+        self.assertEqual(ui.library.to_dict(), lib.to_dict())
+
+    # ---- rendering ----
+
+    def test_render_all_modes_at_multiple_sizes(self):
+        ui = self.ui
+        sizes = [(72, 20), (80, 24), (100, 30), (160, 45)]
+
+        def assert_shape(label):
+            for w, h in sizes:
+                rows = msr.render_screen(ui, w, h)
+                self.assertEqual(len(rows), h, f"{label} {w}x{h} rows")
+                widths = [msr.display_width("".join(text for _, text in row)) for row in rows]
+                self.assertEqual(widths, [w] * h, f"{label} {w}x{h} widths")
+                text = msr.screen_plain_text(rows)
+                self.assertNotIn("渲染出错", text, label)
+            # 过小窗口
+            small = msr.render_screen(ui, 60, 15)
+            self.assertEqual(len(small), 15)
+            self.assertTrue(all(msr.display_width("".join(t for _, t in r)) == 60 for r in small))
+            self.assertIn("终端窗口太小", msr.screen_plain_text(small))
+
+        assert_shape("browse")
+        ui.selected = {"100001"}
+        assert_shape("browse-selected")
+        ui.focus = "tracks"
+        assert_shape("browse-tracks")
+
+        for kind in ("help", "confirm", "input"):
+            if kind == "help":
+                send_key(ui, "?")
+            elif kind == "confirm":
+                ui.focus = "albums"
+                ui._open_confirm()
+            else:
+                ui.mode = "browse"
+                send_key(ui, "d")
+            self.assertEqual(ui.mode, kind)
+            assert_shape(kind)
+            ui.mode = "browse"
+            ui.pending_tasks = []
+            ui.input_error = ""
+
+        # 空索引浏览界面
+        empty_ui = self.make_ui(None)
+        self.ui = empty_ui
+        assert_shape("no-index")
+        self.assertIn("尚未建立", msr.screen_plain_text(msr.render_screen(empty_ui, 80, 24)))
+
+        # 更新模态：使用尚未启动的 BackgroundUpdate 对象
+        ui.mode = "updating"
+        ui.updater = msr.BackgroundUpdate(lambda: FakeIndexClient())
+        assert_shape("updating")
+        ui.updater = None
+        ui.mode = "browse"
+
+    def test_render_download_view_shapes_with_tasks(self):
+        # 用已存在于本地的任务对象模拟各个状态
+        tasks = []
+        statuses = [("done", 1000, 1000), ("downloading", 500, 1000), ("pending", 0, 0),
+                    ("failed", 300, 1000), ("cancelled", 200, 1000), ("skipped", 700, 700),
+                    ("retrying", 300, 1000)]
+        for i, (status, done, total) in enumerate(statuses):
+            t = msr.DownloadTask(
+                cid=f"10000{i}", song_name=f"曲目 {i} " + "长" * 20, album_cid="0001", album_name="Album One",
+                track_number=i + 1, rel_path=Path("a") / f"{i}.wav", dest=self.out_dir / f"{i}.wav",
+                status=status, done_bytes=done, total_bytes=total, error="HTTP 503" if status == "failed" else "",
+            )
+            tasks.append(t)
+        manager = msr.DownloadManager([], msr.MsrClient())
+        manager.tasks = tasks
+        manager.finished_event.clear()
+        ui = self.ui
+        ui.manager = manager
+        ui.mode = "downloading"
+        widths = []
+        for w, h in [(72, 20), (80, 24), (100, 30), (160, 45)]:
+            rows = msr.render_screen(ui, w, h)
+            self.assertEqual(len(rows), h, f"{w}x{h}")
+            widths = [msr.display_width("".join(t for _, t in r)) for r in rows]
+            self.assertEqual(widths, [w] * h)
+            text = msr.screen_plain_text(rows)
+            self.assertIn("下载任务", text)
+            self.assertIn("失败", text)
+            for i in range(1, 7):
+                send_key(ui, "down")
+            self.assertGreaterEqual(ui.dl_cursor, 1)
+        # 模拟结束
+        manager.finished_event.set()
+        rows = msr.render_screen(ui, 100, 30)
+        self.assertEqual(len(rows), 30)
+        self.assertIn("下载结果", msr.screen_plain_text(rows))
+        ui.manager = None
+        ui.mode = "browse"
+
+    def test_prompt_toolkit_headless_app_flow(self):
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        ui = self.ui
+        with create_pipe_input() as inp:
+            app = msr.build_app(ui, input=inp, output=DummyOutput())
+            errors: list[BaseException] = []
+
+            def run():
+                try:
+                    app.run()
+                except BaseException as exc:  # pragma: no cover - 仅失败时走这里
+                    errors.append(exc)
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            try:
+                time.sleep(0.25)
+                self.assertTrue(thread.is_alive())
+                inp.send_text("j q")
+                thread.join(timeout=6)
+            finally:
+                if thread.is_alive():
+                    try:
+                        app.exit(exception=SystemExit("test forced exit"))
+                    except Exception:
+                        pass
+                    thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(ui.album_cursor, 1)
+            self.assertEqual(ui.selected, {"200001", "200002"})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
