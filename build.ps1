@@ -5,9 +5,10 @@
 
 .DESCRIPTION
     Runs the offline test suite, bundles msr.py with PyInstaller (one-file,
-    console mode), prepares a ready-to-run portable directory in dist/ and
-    creates a versioned zip archive. The executable keeps its writable data
-    beside itself: dist/data, dist/downloads and dist/data/settings.json.
+    console mode), embeds version/author resources, prepares a ready-to-run
+    portable directory in dist/ and creates a versioned zip archive. The
+    executable keeps its writable data beside itself: dist/data,
+    dist/downloads and dist/data/settings.json. The build is not code-signed.
 
 .PARAMETER Python
     Python interpreter to use. Defaults to "python"; it must be Windows x64
@@ -82,6 +83,49 @@ if (Test-Path -LiteralPath $BuildRoot) {
 }
 New-Item -ItemType Directory -Path $WorkDir, $SpecDir, $StageDist -Force | Out-Null
 
+# Embed Windows version resources (visible in Explorer -> Properties -> Details).
+# This is unsigned publisher metadata, not an Authenticode signature.
+$VersionNumbers = @()
+foreach ($part in ($Version -split '[.\-+]')) {
+    if ($part -match '^\d+$' -and [int]$part -le 65535) { $VersionNumbers += [int]$part } else { $VersionNumbers += 0 }
+}
+while ($VersionNumbers.Count -lt 4) { $VersionNumbers += 0 }
+$FileVersion = $VersionNumbers[0..3] -join '.'
+$FixedVersion = $VersionNumbers[0..3] -join ', '
+$VersionInfoPath = Join-Path $BuildRoot "version_info.txt"
+$VersionInfo = @"
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=($FixedVersion),
+    prodvers=($FixedVersion),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+    ),
+  kids=[
+    StringFileInfo(
+      [
+      StringTable(
+        '040904B0',
+        [StringStruct('CompanyName', 'Karinnn'),
+        StringStruct('FileDescription', 'MSR Audio Collector - Unofficial Monster Siren Records WAV downloader'),
+        StringStruct('FileVersion', '$FileVersion'),
+        StringStruct('InternalName', 'MSR-Audio-Collector'),
+        StringStruct('LegalCopyright', 'Copyright (c) 2026 Karinnn. Unofficial fan project; not affiliated with Hypergryph.'),
+        StringStruct('OriginalFilename', 'MSR-Audio-Collector.exe'),
+        StringStruct('ProductName', 'MSR Audio Collector'),
+        StringStruct('ProductVersion', '$Version'),
+        StringStruct('Comments', 'Unofficial fan-made collector. Music copyright belongs to Hypergryph and the respective artists.')])
+      ]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"@
+Set-Content -LiteralPath $VersionInfoPath -Value $VersionInfo -Encoding ASCII
+
 Write-Host "[build] Packaging $AppName v$Version with PyInstaller..."
 & $Python -m PyInstaller `
     --noconfirm `
@@ -92,6 +136,7 @@ Write-Host "[build] Packaging $AppName v$Version with PyInstaller..."
     --distpath $StageDist `
     --workpath $WorkDir `
     --specpath $SpecDir `
+    --version-file $VersionInfoPath `
     --log-level WARN `
     msr.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed (exit $LASTEXITCODE)." }
@@ -113,6 +158,12 @@ Copy-Item -LiteralPath (Join-Path $ProjectRoot "LICENSE") -Destination $LicenseD
 if ($LASTEXITCODE -ne 0) { throw "Built executable failed the --help smoke check." }
 & $ExePath list -s "Falling Down" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Built executable could not read dist/data/index.json." }
+$ExeVersionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($ExePath)
+if ($ExeVersionInfo.CompanyName -ne "Karinnn" -or $ExeVersionInfo.FileVersion -ne $FileVersion) {
+    throw "Built executable is missing its embedded version/author metadata."
+}
+Write-Host ("[build] Version metadata: CompanyName={0}; FileVersion={1}" -f `
+    $ExeVersionInfo.CompanyName, $ExeVersionInfo.FileVersion)
 
 if (-not $NoZip) {
     # Windows PowerShell 5.1 needs the base assembly loaded explicitly before

@@ -133,6 +133,10 @@ pwsh -File .\build.ps1
 
 可重复构建；脚本会清理 `build\pyinstaller` 中间目录并重新生成 exe、默认索引和压缩包，但不会递归清理 `dist\data` 或 `dist\downloads`，因此保留便携目录中已有的设置与音频。`build\`、`dist\` 是生成物，不提交到仓库。
 
+**版本信息与签名：** exe 内嵌了 Windows 版本资源，可在“属性 → 详细信息”看到 `CompanyName=Karinnn`、产品名、文件版本、版权与粉丝作品声明；脚本会在烟测阶段校验这些字段。但这些只是文件元数据，**不是数字签名，也不能阻止 Windows SmartScreen 的“未知发布者”提示**。当前构建的 Authenticode 状态是 `NotSigned`；仓库不包含受信任的代码签名证书，无法伪造已验证发布者。若需要正式发布并减少系统拦截，需要自行购买/申请代码签名证书，并在构建后用 `signtool` 对 exe（重新压缩 zip 之前）签名和加时间戳；自签名证书在未手动信任它的电脑上仍会被视为不可信。确认 exe 来自可信构建时，可点 SmartScreen 的“更多信息 → 仍要运行”；不要为此关闭系统安全保护。
+
+**启动排障：** PyInstaller `--onefile` 每次启动都要把运行库解压到 `%TEMP%` 下的 `_MEI*` 目录，因此请把便携包解压到普通、可写、未被安全策略限制的目录后再运行；不要只把 exe 单独移到只读目录，也不要从受限工作区或还留在压缩包预览里的临时路径运行。若一闪而过，请在该目录的 PowerShell 中运行 `.\MSR-Audio-Collector.exe --help` 查看错误；若看到 `[PYI-…:ERROR] Could not create temporary directory!`，通常是 exe 所在目录/启动策略不允许它使用临时目录，请将整个便携包换到仓库项目的 `dist` 或 `%LOCALAPPDATA%\MSR-Audio-Collector` 这类普通目录后运行。项目仓库内重新构建的 `dist\MSR-Audio-Collector.exe` 已用真实伪终端验证能进入 TUI、打开 `i` 信息页并正常退出。
+
 **平台说明：** 当前只构建和实测了 Windows x64 版本。源代码使用 `pathlib`、`requests`、`prompt-toolkit` 和 `mutagen`，没有发现 Windows 专属 API，理论上可在 Linux 安装 Python 3.14 和 `requirements.txt` 后尝试运行源码；但尚未在 Linux 上实际运行测试，也没有 Linux 二进制包，因此目前不把 Linux 列为已验证支持平台。Windows exe 不能在 Linux 上直接运行。
 
 ## 元数据索引
