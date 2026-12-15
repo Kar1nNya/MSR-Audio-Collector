@@ -1,6 +1,6 @@
 # MSR Audio Collector
 
-从[塞壬唱片 Monster Siren 官网](https://monster-siren.hypergryph.com/)拉取专辑 / 歌曲目录，在终端TUI里勾选专辑或单曲，并把 **WAV 原档**下载到本地。
+从[塞壬唱片 Monster Siren 官网](https://monster-siren.hypergryph.com/)拉取专辑 / 歌曲目录，在终端TUI里勾选专辑或单曲，并把 **WAV 原文件**下载到本地。
 
 ## 环境
 
@@ -17,9 +17,6 @@ python -m pip install -r requirements.txt
 
 仓库内已经带有一份真实生成的元数据索引 `data/index.json`（2026-12-15 的数据：306 张专辑 / 944 首歌曲），后续可以手动更新
 
-```powershell
-cd MSR-Audio-Collector
-
 # 1) 从[Release](https://github.com/Kar1nNya/MSR-Audio-Collector/releases)下载最新发行版
 
 # 2) 启动 TUI（首次没有索引时可先在界面里按 u，或先运行下一行）
@@ -27,7 +24,6 @@ cd MSR-Audio-Collector
 # 3) 在本地索引中搜索（不联网）
 
 # 4) 指定本次的下载目录 / 并发数
-```
 
 - 元数据索引：`data/index.json`；下载目录与主题设置：`data/settings.json`；默认下载目录：`downloads\`。
 - 索引只在 TUI 按 `u` 时更新，启动、选择、下载都不会自动刷新索引。
@@ -54,25 +50,6 @@ cd MSR-Audio-Collector
 | `q` | 浏览状态退出；在已结束的下载结果页返回 |
 
 下载界面会显示总进度、每首歌曲进度 / 速度 / 大小和成功、跳过、失败、取消、重试数量；失败的歌曲会明确显示原因。
-
-## 主题外观
-
-内置六套配色：**蓝色（默认）、红色、粉色、橙色、白色、绿色**。TUI 内按 `t` 立即切换并写入 `data/settings.json` 的 `theme` 字段，下次启动自动沿用；切换不会改动已保存的下载目录。成功、警告、失败、已勾选等状态色保持固定，便于辨认下载状态。
-
-也可以在本次启动时临时指定主题（优先级：`--theme` > 已保存设置 > 默认蓝色；命令行覆盖不会改写已保存值）：
-
-```powershell
-python msr.py --theme pink
-python msr.py --theme 粉色
-```
-
-`--theme` 接受 `blue` / `red` / `pink` / `orange` / `white` / `green`，也接受 `蓝色` / `红色` / `粉色` / `橙色` / `白色` / `绿色`（英文不区分大小写）。
-
-### 启动画面
-
-启动 TUI 时会先在终端展示一帧完全居中的启动画：字标直接复用 `i` 信息弹窗里的 sub-zero 风格 `MSR`（`INFO_ART`，5 行纯 ASCII），下方是 `MONSTER SIREN RECORDS  /  AUDIO COLLECTOR` 与版本号。窄屏（至少 36 列、8 行）保留同一字标并改用短副标题 `MSR AUDIO COLLECTOR`；再小则降级为应用名和版本，不会把字标裁成半截。
-
-启动画的**整屏底色与当前 TUI 主题的背景色相同**，字标、副标题和版本使用对应的主题强调色；它遵循与 TUI 相同的主题优先级（`--theme` > 已保存设置 > 默认蓝色），所以粉色界面从启动第一帧起就是粉色主题的深色底。启动画至少展示 0.8 秒（包含启动初始化耗时），随后恢复光标并交给 TUI；退出后仍回到原来的终端内容，不依赖外部字体或联网。
 
 ## 下载行为
 
