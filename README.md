@@ -68,6 +68,12 @@ python msr.py --theme 粉色
 
 `--theme` 接受 `blue` / `red` / `pink` / `orange` / `white` / `green`，也接受 `蓝色` / `红色` / `粉色` / `橙色` / `白色` / `绿色`（英文不区分大小写）。
 
+### 启动画面
+
+启动 TUI 时会先在终端展示一帧完全居中的启动画：字标直接复用 `i` 信息弹窗里的 sub-zero 风格 `MSR`（`INFO_ART`，5 行纯 ASCII），下方是 `MONSTER SIREN RECORDS  /  AUDIO COLLECTOR` 与版本号。窄屏（至少 36 列、8 行）保留同一字标并改用短副标题 `MSR AUDIO COLLECTOR`；再小则降级为应用名和版本，不会把字标裁成半截。
+
+启动画的**整屏底色与当前 TUI 主题的背景色相同**，字标、副标题和版本使用对应的主题强调色；它遵循与 TUI 相同的主题优先级（`--theme` > 已保存设置 > 默认蓝色），所以粉色界面从启动第一帧起就是粉色主题的深色底。启动画至少展示 0.8 秒（包含启动初始化耗时），随后恢复光标并交给 TUI；退出后仍回到原来的终端内容，不依赖外部字体或联网。
+
 ## 下载行为
 
 - 保存结构：`<保存目录>\<专辑名>\<两位数官方曲目序号> - <歌名>.wav`。
@@ -118,7 +124,7 @@ python msr.py --out DIR --jobs N --theme pink
 
 ## 构建 Windows exe
 
-仓库提供 PowerShell 构建脚本 [build.ps1](build.ps1)，在 Windows x64、Python 3.14 下使用 PyInstaller 6.20.0 打出单文件、带控制台的便携 exe；打包依赖单独固定在 [requirements-build.txt](requirements-build.txt)。运行依赖不包含 FFmpeg、libFLAC 或编译工具链。
+仓库提供 PowerShell 构建脚本 [build.ps1](build.ps1)，在 Windows x64、Python 3.14 下使用 PyInstaller 6.20.0 以目录模式（onedir）打出带控制台的便携版本；打包依赖单独固定在 [requirements-build.txt](requirements-build.txt)。运行依赖不包含 FFmpeg、libFLAC 或编译工具链。
 
 ```powershell
 python -m pip install -r requirements-build.txt
@@ -127,15 +133,16 @@ pwsh -File .\build.ps1
 
 脚本会先跑离线测试，再打包并烟测最终 exe；`-InstallDependencies` 可让脚本自行安装构建依赖，`-SkipTests` 跳过打包前的测试，`-NoZip` 不生成压缩包。输出：
 
-- `dist\MSR-Audio-Collector.exe`：单文件可执行程序，需和 `dist\data` 放在一起分发。
+- `dist\MSR-Audio-Collector.exe`：启动入口，必须与同目录的 `_internal\`、`data\` 一起分发，不能只复制 exe。
+- `dist\_internal\`：PyInstaller 解出的 Python 运行时和依赖库；构建时自动刷新，不要手动删除。
 - `dist\data\index.json`：随包携带的目录快照，首次运行不需要先 `update`；目录或下载状态仍写到 exe 同级的 `dist\data`、`dist\downloads`。
-- `dist\MSR-Audio-Collector-v0.1.0-windows-x64.zip`：便携包，只含 exe、默认索引、README 和 LICENSE，不含你的设置或下载文件。
+- `dist\MSR-Audio-Collector-v0.1.0-windows-x64.zip`：便携包，含 exe、`_internal\`、默认索引、README 和 LICENSE，不含你的设置或下载文件；请完整解压后运行。
 
-可重复构建；脚本会清理 `build\pyinstaller` 中间目录并重新生成 exe、默认索引和压缩包，但不会递归清理 `dist\data` 或 `dist\downloads`，因此保留便携目录中已有的设置与音频。`build\`、`dist\` 是生成物，不提交到仓库。
+可重复构建；脚本会清理 `build\pyinstaller` 中间目录并重新生成 exe、`_internal\`、默认索引和压缩包，但不会递归清理 `dist\data` 或 `dist\downloads`，因此保留便携目录中已有的设置与音频。`build\`、`dist\` 是生成物，不提交到仓库。
 
 **版本信息与签名：** exe 内嵌了 Windows 版本资源，可在“属性 → 详细信息”看到 `CompanyName=Karinnn`、产品名、文件版本、版权与粉丝作品声明；脚本会在烟测阶段校验这些字段。但这些只是文件元数据，**不是数字签名，也不能阻止 Windows SmartScreen 的“未知发布者”提示**。当前构建的 Authenticode 状态是 `NotSigned`；仓库不包含受信任的代码签名证书，无法伪造已验证发布者。若需要正式发布并减少系统拦截，需要自行购买/申请代码签名证书，并在构建后用 `signtool` 对 exe（重新压缩 zip 之前）签名和加时间戳；自签名证书在未手动信任它的电脑上仍会被视为不可信。确认 exe 来自可信构建时，可点 SmartScreen 的“更多信息 → 仍要运行”；不要为此关闭系统安全保护。
 
-**启动排障：** PyInstaller `--onefile` 每次启动都要把运行库解压到 `%TEMP%` 下的 `_MEI*` 目录，因此请把便携包解压到普通、可写、未被安全策略限制的目录后再运行；不要只把 exe 单独移到只读目录，也不要从受限工作区或还留在压缩包预览里的临时路径运行。若一闪而过，请在该目录的 PowerShell 中运行 `.\MSR-Audio-Collector.exe --help` 查看错误；若看到 `[PYI-…:ERROR] Could not create temporary directory!`，通常是 exe 所在目录/启动策略不允许它使用临时目录，请将整个便携包换到仓库项目的 `dist` 或 `%LOCALAPPDATA%\MSR-Audio-Collector` 这类普通目录后运行。项目仓库内重新构建的 `dist\MSR-Audio-Collector.exe` 已用真实伪终端验证能进入 TUI、打开 `i` 信息页并正常退出。
+**启动速度与排障：** 发布版已从 PyInstaller `--onefile` 改为 `--onedir`：单文件模式每次启动都要先把运行库解压到 `%TEMP%` 下的 `_MEI*`，空白约 1.3～1.7 秒，无法及时展示启动画；目录模式直接复用 `_internal\`，本机源码启动从进程启动到启动画约 0.26 秒，打包版冷/热启动受磁盘缓存与系统扫描影响。若移动发行版，请完整解压并保留 exe 同级的 `_internal\` 与 `data\`；只复制 exe 会因缺少运行库而无法启动。若一闪而过，请在该目录的 PowerShell 中运行 `.\MSR-Audio-Collector.exe --help` 查看错误。仓库的构建产物已通过 rc/zip CRC 检查，并在解压副本上用真实伪终端验证：启动画使用当前主题底色与信息弹窗的同一字标，随后能进入 TUI、打开 `i` 信息页并正常退出。
 
 **平台说明：** 当前只构建和实测了 Windows x64 版本。源代码使用 `pathlib`、`requests`、`prompt-toolkit` 和 `mutagen`，没有发现 Windows 专属 API，理论上可在 Linux 安装 Python 3.14 和 `requirements.txt` 后尝试运行源码；但尚未在 Linux 上实际运行测试，也没有 Linux 二进制包，因此目前不把 Linux 列为已验证支持平台。Windows exe 不能在 Linux 上直接运行。
 
@@ -153,7 +160,7 @@ pwsh -File .\build.ps1
 python -m unittest discover -s tests -v
 ```
 
-本次交付实测：45 个用例全部通过（含元数据标签写入/读回/失败清理、六套主题配色解析、切换持久化、保存失败降级、真实 prompt_toolkit 无头运行中主题即时生效、`i` 信息弹窗的内容/尺寸/按键关闭/无头交互，以及源码与 PyInstaller 冻结根目录解析）；另外真实执行了全量索引构建（306 专辑 / 944 首），此前的冒烟下载 `697672` 的 58,547,290 字节 WAV 经 `ffprobe` 确认为有效 WAV（时长 201.95 秒）。冒烟下载的临时文件已清理，没有把整首音频留在仓库。
+本次交付实测：55 个用例全部通过（含元数据标签写入/读回/失败清理、六套主题配色解析、切换持久化、保存失败降级、真实 prompt_toolkit 无头运行中主题即时生效、`i` 信息弹窗的内容/尺寸/按键关闭/无头交互、启动画复用同一份 MSR 字标/各尺寸居中/主题底色与 TUI 根样式一致/终端恢复，以及源码与 PyInstaller 冻结根目录解析）；另外真实执行了全量索引构建（306 专辑 / 944 首），此前的冒烟下载 `697672` 的 58,547,290 字节 WAV 经 `ffprobe` 确认为有效 WAV（时长 201.95 秒）。冒烟下载的临时文件已清理，没有把整首音频留在仓库。
 
 补做自动标签后的真实联网验证：用当前脚本重新下载歌曲 `514597`（`Falling Down into Dreamland`）到临时目录，36,865,546 字节的成品自动带 ID3v2.3 标签及上述 `COMM` 备注；`ffprobe` 正确读出标题、专辑、曲目/专辑艺人、曲序和备注，音频流仍为 `pcm_s24le` / 48 kHz / 双声道 / 128 秒。成品与升级前下载的同曲 WAV 的 `data` 块 SHA-256 完全一致，原有 WAV 未被改写，临时成品已清理。
 

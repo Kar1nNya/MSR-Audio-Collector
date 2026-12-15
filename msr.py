@@ -68,6 +68,7 @@ API_HOST = "monster-siren.hypergryph.com"
 SCHEMA_VERSION = 1
 DEFAULT_JOBS = 2
 DEFAULT_THEME = "blue"
+STARTUP_SPLASH_SECONDS = 0.8
 THEME_ORDER = ("blue", "red", "pink", "orange", "white", "green")
 THEME_LABELS = {
     "blue": "蓝色",
@@ -1219,6 +1220,11 @@ INFO_DISCLAIMER = (
     ("", "与 HyperGryph、上海鹰角网络科技有限公司无关。"),
     ("", "音乐版权归上海鹰角网络科技有限公司和艺术家们所有。"),
 )
+
+# 启动画面直接复用信息弹窗里的 sub-zero 风格 MSR 字标（INFO_ART），
+# 两处始终是同一份纯 ASCII 文字，不引入运行时字体库。
+STARTUP_TAGLINE = "MONSTER SIREN RECORDS  /  AUDIO COLLECTOR"
+STARTUP_COMPACT_TAGLINE = "MSR AUDIO COLLECTOR"
 
 
 class BackgroundUpdate:
@@ -2931,6 +2937,145 @@ def _make_prompt_style(theme: str = DEFAULT_THEME):
     return _cached_prompt_style(normalize_theme(theme) or DEFAULT_THEME)
 
 
+def _ansi_foreground(hex_color: str) -> str:
+    """把主题的 #rrggbb 颜色转成 24-bit ANSI 前景色。"""
+    return _ansi_truecolor(hex_color, 38)
+
+
+def _ansi_background(hex_color: str) -> str:
+    """把主题的 #rrggbb 颜色转成 24-bit ANSI 背景色。"""
+    return _ansi_truecolor(hex_color, 48)
+
+
+def _ansi_truecolor(hex_color: str, layer: int) -> str:
+    value = hex_color.lstrip("#")
+    red, green, blue = (int(value[i:i + 2], 16) for i in (0, 2, 4))
+    return f"\x1b[{layer};2;{red};{green};{blue}m"
+
+
+def _startup_splash_rows(
+    columns: int, rows: int, version: str = APP_VERSION
+) -> list[tuple[str, str]]:
+    """返回启动屏的 (主题样式, 已水平定位的文本)，不输出也不清屏。"""
+    columns = max(1, int(columns))
+    rows = max(1, int(rows))
+    version = str(version)
+    art_width = max(display_width(line) for line in INFO_ART)
+    tagline_width = display_width(STARTUP_TAGLINE)
+    compact_width = max(art_width, display_width(STARTUP_COMPACT_TAGLINE))
+    lines: list[tuple[str, str]]
+    if columns >= max(art_width, tagline_width) + 2 and rows >= len(INFO_ART) + 3:
+        art = [
+            ("accent", line + " " * (art_width - display_width(line)))
+            for line in INFO_ART
+        ]
+        lines = art + [
+            ("", ""),
+            ("accent_light", STARTUP_TAGLINE),
+            ("dim", fit_prefix(f"v{version}", columns)),
+        ]
+    elif columns >= compact_width + 2 and rows >= len(INFO_ART) + 3:
+        art = [
+            ("accent", line + " " * (compact_width - display_width(line)))
+            for line in INFO_ART
+        ]
+        lines = art + [
+            ("", ""),
+            ("accent_light", STARTUP_COMPACT_TAGLINE),
+            ("dim", fit_prefix(f"v{version}", columns)),
+        ]
+    else:
+        # 极小终端也要保证内容完全落在视口内，不留下半截字画。
+        lines = [("accent_light", fit_prefix(APP_NAME.upper(), columns))]
+        if rows >= 2:
+            lines.append(("dim", fit_prefix(f"v{version}", columns)))
+    top = max(0, (rows - len(lines)) // 2)
+    screen: list[tuple[str, str]] = [("", "") for _ in range(top)]
+    for style, text in lines:
+        gap = max(0, columns - display_width(text))
+        screen.append((style, " " * (gap // 2) + text))
+    screen.extend(("", "") for _ in range(rows - len(screen)))
+    return screen
+
+
+def render_startup_splash(
+    columns: int, rows: int, version: str = APP_VERSION
+) -> list[str]:
+    """生成恰好 columns×rows 的纯文本启动屏（测试与终端预览共用）。"""
+    columns = max(1, int(columns))
+    rows = max(1, int(rows))
+    screen = _startup_splash_rows(columns, rows, version)
+    return [
+        text + " " * max(0, columns - display_width(text))
+        for _, text in screen
+    ]
+
+
+def _paint_startup_splash(
+    theme: str = DEFAULT_THEME,
+    *,
+    stream: Any = None,
+    terminal_size: tuple[int, int] | None = None,
+) -> float | None:
+    """在独立备用屏绘制居中的彩色启动画面，返回完成绘制的时间。"""
+    target = stream if stream is not None else sys.stdout
+    if terminal_size is None:
+        try:
+            size = os.get_terminal_size(target.fileno())
+            columns, rows = size.columns, size.lines
+        except (OSError, AttributeError, ValueError):
+            columns, rows = 80, 24
+    else:
+        columns, rows = terminal_size
+    key = normalize_theme(theme) or DEFAULT_THEME
+    palette = _THEME_TOKENS[key]
+    background = _ansi_background(palette["bg"])
+    painted: list[str] = []
+    for style, text in _startup_splash_rows(columns, rows):
+        visible = text.rstrip()
+        if not visible:
+            painted.append("")
+        else:
+            prefix = "\x1b[1m" if style == "accent_light" else ""
+            painted.append(
+                prefix + background + _ansi_foreground(palette[style]) + visible + "\x1b[0m"
+            )
+    payload = (
+        "\x1b[?1049h\x1b[?25l"
+        + background
+        + "\x1b[2J\x1b[H"
+        + "\n".join(painted)
+        + "\x1b[0m"
+    )
+    try:
+        target.write(payload)
+        target.flush()
+    except (OSError, ValueError):
+        return None
+    return time.monotonic()
+
+
+def _restore_startup_terminal(*, stream: Any = None) -> None:
+    """离开启动屏的备用屏并恢复光标，不覆盖用户原来的终端内容。"""
+    target = stream if stream is not None else sys.stdout
+    try:
+        target.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+        target.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _wait_startup_splash(
+    started_at: float | None, hold_seconds: float = STARTUP_SPLASH_SECONDS
+) -> None:
+    """让启动屏至少展示 hold_seconds（包含绘制后的初始化耗时）。"""
+    if started_at is None or hold_seconds <= 0:
+        return
+    remaining = hold_seconds - (time.monotonic() - started_at)
+    if remaining > 0:
+        time.sleep(remaining)
+
+
 def build_app(ui: CollectorUI, *, input=None, output=None):
     """构建 prompt_toolkit Application（可注入 input/output 便于自动化测试）。"""
     from prompt_toolkit import Application
@@ -3110,24 +3255,38 @@ def run_tui(
     settings = load_settings(settings_path)
     download_dir = _resolve_initial_dir(out, settings)
     selected_theme = _resolve_initial_theme(theme, settings)
-    ui = CollectorUI(
-        library,
-        index_path=index_path,
-        settings_path=settings_path,
-        download_dir=download_dir,
-        jobs=jobs,
-        client_factory=client_factory,
-        theme=selected_theme,
-    )
-    if index_error:
-        ui._set_message(f"索引读取失败：{index_error}", "error")
-    app = build_app(ui)
+    ui: CollectorUI | None = None
+    splash_started: float | None = None
+    splash_active = False
     try:
+        # 尽早绘制：PyInstaller 解包发生在进入 Python 之前，这里能覆盖的是解包
+        # 结束后的导入 / 初始化阶段；余下的主题与程序信息初始化也计入展示时间。
+        splash_started = _paint_startup_splash(selected_theme)
+        splash_active = splash_started is not None
+        ui = CollectorUI(
+            library,
+            index_path=index_path,
+            settings_path=settings_path,
+            download_dir=download_dir,
+            jobs=jobs,
+            client_factory=client_factory,
+            theme=selected_theme,
+        )
+        if index_error:
+            ui._set_message(f"索引读取失败：{index_error}", "error")
+        app = build_app(ui)
+        _wait_startup_splash(splash_started)
+        if splash_active:
+            _restore_startup_terminal()
+            splash_active = False
         app.run()
     except KeyboardInterrupt:
         pass
     finally:
-        ui.shutdown()
+        if splash_active:
+            _restore_startup_terminal()
+        if ui is not None:
+            ui.shutdown()
     return 0
 
 

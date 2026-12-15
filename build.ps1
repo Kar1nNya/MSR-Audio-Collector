@@ -4,11 +4,13 @@
     Build a portable Windows x64 executable of MSR Audio Collector.
 
 .DESCRIPTION
-    Runs the offline test suite, bundles msr.py with PyInstaller (one-file,
+    Runs the offline test suite, bundles msr.py with PyInstaller (onedir,
     console mode), embeds version/author resources, prepares a ready-to-run
-    portable directory in dist/ and creates a versioned zip archive. The
-    executable keeps its writable data beside itself: dist/data,
-    dist/downloads and dist/data/settings.json. The build is not code-signed.
+    portable directory in dist/ and creates a versioned zip archive. Onedir
+    avoids one-file extraction on every launch so the terminal splash appears
+    promptly. The executable keeps its writable data beside itself:
+    dist/data, dist/downloads and dist/data/settings.json. The build is not
+    code-signed.
 
 .PARAMETER Python
     Python interpreter to use. Defaults to "python"; it must be Windows x64
@@ -68,8 +70,11 @@ $WorkDir = Join-Path $BuildRoot "work"
 $SpecDir = Join-Path $BuildRoot "spec"
 $StageDist = Join-Path $BuildRoot "dist"
 $DistDir = Join-Path $ProjectRoot "dist"
-$StageExe = Join-Path $StageDist "$AppName.exe"
+$StageAppDir = Join-Path $StageDist $AppName
+$StageExe = Join-Path $StageAppDir "$AppName.exe"
+$StageInternal = Join-Path $StageAppDir "_internal"
 $ExePath = Join-Path $DistDir "$AppName.exe"
+$InternalDir = Join-Path $DistDir "_internal"
 $DataDir = Join-Path $DistDir "data"
 $IndexDest = Join-Path $DataDir "index.json"
 $ReadmeDest = Join-Path $DistDir "README.md"
@@ -130,7 +135,7 @@ Write-Host "[build] Packaging $AppName v$Version with PyInstaller..."
 & $Python -m PyInstaller `
     --noconfirm `
     --clean `
-    --onefile `
+    --onedir `
     --console `
     --name $AppName `
     --distpath $StageDist `
@@ -148,7 +153,9 @@ New-Item -ItemType Directory -Path $DistDir, $DataDir -Force | Out-Null
 foreach ($generated in @($ExePath, $ZipPath)) {
     if (Test-Path -LiteralPath $generated) { Remove-Item -LiteralPath $generated -Force }
 }
+if (Test-Path -LiteralPath $InternalDir) { Remove-Item -LiteralPath $InternalDir -Recurse -Force }
 Copy-Item -LiteralPath $StageExe -Destination $ExePath -Force
+Copy-Item -LiteralPath $StageInternal -Destination $InternalDir -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "data\index.json") -Destination $IndexDest -Force
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "README.md") -Destination $ReadmeDest -Force
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "LICENSE") -Destination $LicenseDest -Force
@@ -177,6 +184,10 @@ if (-not $NoZip) {
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $IndexDest, "data/index.json", $level) | Out-Null
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $ReadmeDest, "README.md", $level) | Out-Null
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $LicenseDest, "LICENSE", $level) | Out-Null
+        Get-ChildItem -LiteralPath $InternalDir -Recurse -File | ForEach-Object {
+            $entryName = "_internal/" + $_.FullName.Substring($InternalDir.Length + 1).Replace('\', '/')
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $entryName, $level) | Out-Null
+        }
     }
     finally {
         $zip.Dispose()
@@ -186,5 +197,6 @@ if (-not $NoZip) {
 
 $ExeInfo = Get-Item -LiteralPath $ExePath
 Write-Host ("[build] Executable: {0} ({1:N0} bytes)" -f $ExePath, $ExeInfo.Length)
+Write-Host "[build] Runtime directory: $InternalDir"
 Write-Host "[build] Portable data: $DataDir"
 Write-Host "[build] Done."

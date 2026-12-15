@@ -1429,5 +1429,194 @@ class UITests(unittest.TestCase):
             self.assertEqual(msr.load_settings(self.settings_path)["theme"], "red")
 
 
+class StartupSplashTests(unittest.TestCase):
+    def test_startup_art_is_static_pure_ascii(self):
+        self.assertEqual(len(msr.INFO_ART), 5)
+        self.assertEqual(max(msr.display_width(line) for line in msr.INFO_ART), 34)
+        self.assertTrue(msr.INFO_ART[0].startswith(" __"))
+        for line in msr.INFO_ART:
+            self.assertTrue(all(32 <= ord(ch) <= 126 for ch in line))
+        for line in (msr.STARTUP_TAGLINE, msr.STARTUP_COMPACT_TAGLINE):
+            self.assertTrue(all(32 <= ord(ch) <= 126 for ch in line))
+        # 启动画与信息弹窗共用同一份 MSR 字标，而不是另维护一套字体。
+        self.assertFalse(hasattr(msr, "STARTUP_ART"))
+        # 不能悄悄依赖设计阶段用过的 pyfiglet。
+        self.assertNotIn("pyfiglet", sys.modules)
+
+    def test_wide_startup_splash_is_fully_centered(self):
+        art_width = max(msr.display_width(line) for line in msr.INFO_ART)
+        content_height = len(msr.INFO_ART) + 3
+        for columns, rows in [(118, 34), (80, 24), (70, 14), (43, 8)]:
+            with self.subTest(size=(columns, rows)):
+                screen = msr.render_startup_splash(columns, rows)
+                self.assertEqual(len(screen), rows)
+                self.assertTrue(all(msr.display_width(line) == columns for line in screen))
+                top = (rows - content_height) // 2
+                self.assertTrue(all(not line.strip() for line in screen[:top]))
+                self.assertTrue(all(not line.strip() for line in screen[top + content_height:]))
+                left = (columns - art_width) // 2
+                for index, raw in enumerate(msr.INFO_ART):
+                    expected = (" " * left + raw).ljust(columns)
+                    self.assertEqual(screen[top + index], expected)
+                tagline = msr.STARTUP_TAGLINE
+                tag_left = (columns - msr.display_width(tagline)) // 2
+                self.assertFalse(screen[top + len(msr.INFO_ART)].strip())
+                self.assertEqual(screen[top + len(msr.INFO_ART) + 1], (" " * tag_left + tagline).ljust(columns))
+                version = f"v{msr.APP_VERSION}"
+                ver_left = (columns - msr.display_width(version)) // 2
+                self.assertEqual(screen[top + len(msr.INFO_ART) + 2], (" " * ver_left + version).ljust(columns))
+                # 整块内容上下留白相等或最多相差一行；左右严格对中。
+                self.assertLessEqual(abs(top - (rows - top - content_height)), 1)
+
+    def test_compact_startup_splash_uses_same_art_with_short_tagline(self):
+        for columns, rows in [(42, 12), (40, 12), (36, 8)]:
+            with self.subTest(size=(columns, rows)):
+                screen = msr.render_startup_splash(columns, rows)
+                self.assertEqual(len(screen), rows)
+                self.assertTrue(all(msr.display_width(line) == columns for line in screen))
+                content_height = len(msr.INFO_ART) + 3
+                top = (rows - content_height) // 2
+                width = max(msr.display_width(line) for line in msr.INFO_ART)
+                left = (columns - width) // 2
+                for index, raw in enumerate(msr.INFO_ART):
+                    self.assertEqual(screen[top + index], (" " * left + raw).ljust(columns))
+                # 窄屏只缩短副标题，字标仍是信息弹窗里的同一份 MSR。
+                self.assertNotIn(msr.STARTUP_TAGLINE, "\n".join(screen))
+                tagline = msr.STARTUP_COMPACT_TAGLINE
+                tag_left = (columns - msr.display_width(tagline)) // 2
+                self.assertEqual(screen[top + len(msr.INFO_ART) + 1], (" " * tag_left + tagline).ljust(columns))
+
+    def test_tiny_terminal_falls_back_without_overflow(self):
+        for columns, rows in [(35, 10), (20, 4), (17, 2), (10, 2), (3, 1), (1, 1), (1, 5)]:
+            with self.subTest(size=(columns, rows)):
+                screen = msr.render_startup_splash(columns, rows)
+                self.assertEqual(len(screen), rows)
+                self.assertTrue(all(msr.display_width(line) == columns for line in screen))
+                visible = [line.strip() for line in screen if line.strip()]
+                self.assertTrue(visible)
+                for line in visible:
+                    self.assertNotIn("\n", line)
+                    self.assertLessEqual(msr.display_width(line), columns)
+                    self.assertEqual(line, line.strip())
+        self.assertEqual(msr.render_startup_splash(20, 1)[0].strip(), msr.APP_NAME.upper())
+        self.assertIn(msr.APP_VERSION, "\n".join(msr.render_startup_splash(20, 4)))
+
+    def test_splash_version_and_centering_follow_arguments(self):
+        plain = msr.render_startup_splash(80, 24, version="9.8.7")
+        self.assertTrue(any(line.strip() == "v9.8.7" for line in plain))
+        self.assertFalse(any(line.strip() == f"v{msr.APP_VERSION}" for line in plain))
+        # 奇数余量取 floor：内容位于上半部但只多一行留白在下方。
+        short = msr.render_startup_splash(36, 9)
+        visible = [i for i, line in enumerate(short) if line.strip()]
+        self.assertEqual(visible[0], 0)
+        self.assertEqual(visible[-1], 7)
+
+    def test_paint_uses_theme_color_truecolor_and_restore_is_clean(self):
+        buf = io.StringIO()
+        started = msr._paint_startup_splash("pink", stream=buf, terminal_size=(80, 24))
+        self.assertIsInstance(started, float)
+        output = buf.getvalue()
+        pink = msr._THEME_TOKENS["pink"]
+        background = msr._ansi_background(pink["bg"])
+        self.assertTrue(output.startswith("\x1b[?1049h\x1b[?25l" + background + "\x1b[2J\x1b[H"))
+        self.assertNotIn("\x1b[?1049l", output)
+        self.assertIn(background + "\x1b[38;2;244;114;182m", output)  # accent：MSR 字标
+        self.assertIn("\x1b[1m" + background + "\x1b[38;2;249;168;212m", output)  # accent_light：副标题加粗
+        self.assertIn(background + msr._ansi_foreground(pink["dim"]), output)
+        self.assertIn(msr.INFO_ART[0].rstrip(), output)
+        self.assertIn(msr.STARTUP_TAGLINE, output)
+        self.assertNotIn("Monster Siren Records\r", output)
+        self.assertTrue(output.endswith("\x1b[0m"))
+        buf.truncate(0)
+        buf.seek(0)
+        msr._restore_startup_terminal(stream=buf)
+        self.assertEqual(buf.getvalue(), "\x1b[0m\x1b[?25h\x1b[?1049l")
+
+    def test_splash_background_matches_each_tui_theme(self):
+        for theme in msr.THEME_ORDER:
+            with self.subTest(theme=theme):
+                palette = msr._THEME_TOKENS[theme]
+                background = msr._ansi_background(palette["bg"])
+                # 与 prompt_toolkit 中 TUI 根样式（base）实际解析出的背景一致。
+                attrs = msr._make_prompt_style(theme).get_attrs_for_style_str("class:base")
+                self.assertEqual(attrs.bgcolor, palette["bg"].lstrip("#"))
+                self.assertEqual(
+                    background,
+                    "\x1b[48;2;{};{};{}m".format(
+                        *[int(palette["bg"].lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)]
+                    ),
+                )
+                buf = io.StringIO()
+                msr._paint_startup_splash(theme, stream=buf, terminal_size=(80, 24))
+                output = buf.getvalue()
+                visible_rows = sum(
+                    1 for _, text in msr._startup_splash_rows(80, 24) if text.strip()
+                )
+                self.assertIn("\x1b[?1049h\x1b[?25l" + background + "\x1b[2J\x1b[H", output)
+                # 全屏清屏前先设底色，每个非空内容行也带同一底色。
+                self.assertEqual(output.count(background), visible_rows + 1)
+
+    def test_splash_hold_uses_elapsed_initialization_time(self):
+        with mock.patch.object(msr.time, "monotonic", return_value=10.5), \
+                mock.patch.object(msr.time, "sleep") as sleep:
+            msr._wait_startup_splash(10.0, 0.8)
+            sleep.assert_called_once()
+            self.assertAlmostEqual(sleep.call_args.args[0], 0.3, places=6)
+        with mock.patch.object(msr.time, "monotonic", return_value=11.0), \
+                mock.patch.object(msr.time, "sleep") as sleep:
+            msr._wait_startup_splash(10.0, 0.8)
+            sleep.assert_not_called()
+        with mock.patch.object(msr.time, "sleep") as sleep:
+            msr._wait_startup_splash(None)
+            msr._wait_startup_splash(10.0, 0.0)
+            sleep.assert_not_called()
+
+    def test_run_tui_handoff_order_and_cleanup(self):
+        events: list[object] = []
+        fake_ui = mock.MagicMock()
+        fake_ui.shutdown.side_effect = lambda: events.append("shutdown")
+        fake_app = mock.MagicMock()
+        fake_app.run.side_effect = lambda: events.append("run")
+        fake_in = SimpleNamespace(isatty=lambda: True)
+        fake_out = SimpleNamespace(isatty=lambda: True)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(msr.sys, "stdin", fake_in), \
+                mock.patch.object(msr.sys, "stdout", fake_out), \
+                mock.patch.object(msr, "load_index", return_value=None) as load_index, \
+                mock.patch.object(msr, "load_settings", return_value={"theme": "green"}), \
+                mock.patch.object(msr, "_paint_startup_splash", side_effect=lambda t: events.append(("paint", t)) or 1.0) as paint, \
+                mock.patch.object(msr, "CollectorUI", return_value=fake_ui) as ui_cls, \
+                mock.patch.object(msr, "build_app", side_effect=lambda u: events.append("build") or fake_app), \
+                mock.patch.object(msr, "_wait_startup_splash", side_effect=lambda t: events.append(("wait", t))), \
+                mock.patch.object(msr, "_restore_startup_terminal", side_effect=lambda: events.append("restore")) as restore:
+            code = msr.run_tui(data_dir=Path(tmp), theme=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(events, [("paint", "green"), "build", ("wait", 1.0), "restore", "run", "shutdown"])
+        paint.assert_called_once_with("green")
+        restore.assert_called_once_with()
+        ui_cls.assert_called_once()
+        self.assertEqual(ui_cls.call_args.kwargs["theme"], "green")
+        load_index.assert_called_once()
+        fake_app.run.assert_called_once_with()
+
+    def test_run_tui_restores_terminal_if_initialization_fails(self):
+        fake_ui = mock.MagicMock()
+        fake_in = SimpleNamespace(isatty=lambda: True)
+        fake_out = SimpleNamespace(isatty=lambda: True)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(msr.sys, "stdin", fake_in), \
+                mock.patch.object(msr.sys, "stdout", fake_out), \
+                mock.patch.object(msr, "load_index", return_value=None), \
+                mock.patch.object(msr, "load_settings", return_value={}), \
+                mock.patch.object(msr, "_paint_startup_splash", return_value=1.0), \
+                mock.patch.object(msr, "CollectorUI", return_value=fake_ui), \
+                mock.patch.object(msr, "build_app", side_effect=RuntimeError("boom")), \
+                mock.patch.object(msr, "_restore_startup_terminal") as restore:
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                msr.run_tui(data_dir=Path(tmp))
+        restore.assert_called_once_with()
+        fake_ui.shutdown.assert_called_once_with()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
