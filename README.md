@@ -16,7 +16,7 @@ python -m pip install -r requirements.txt
 ## 快速开始
 
 仓库内已经带有一份真实生成的元数据索引 `data/index.json`（2026-12-15 的数据：306 张专辑 / 944 首歌曲），后续可以手动更新
-
+```
 # 1) 从[Release](https://github.com/Kar1nNya/MSR-Audio-Collector/releases)下载最新发行版
 
 # 2) 启动 TUI（首次没有索引时可先在界面里按 u，或先运行下一行）
@@ -24,7 +24,7 @@ python -m pip install -r requirements.txt
 # 3) 在本地索引中搜索（不联网）
 
 # 4) 指定本次的下载目录 / 并发数
-
+```
 - 元数据索引：`data/index.json`；下载目录与主题设置：`data/settings.json`；默认下载目录：`downloads\`。
 - 索引只在 TUI 按 `u` 时更新，启动、选择、下载都不会自动刷新索引。
 
