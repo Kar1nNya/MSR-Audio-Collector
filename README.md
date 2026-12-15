@@ -2,6 +2,10 @@
 
 从[塞壬唱片 Monster Siren 官网](https://monster-siren.hypergryph.com/)拉取专辑 / 歌曲目录，在终端TUI里勾选专辑或单曲，并把 **WAV 原文件**下载到本地。
 
+## 截图
+<img width="1736" height="1049" alt="image" src="https://github.com/user-attachments/assets/6103e827-33f7-4537-a6e3-dcfb5d887ddb" />
+
+
 ## 环境
 
 - Windows + Python 3.14（开发环境：Python 3.14.3）；Linux / macOS 的理论兼容性未做实测。
